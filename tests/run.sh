@@ -3,10 +3,10 @@
 set -eu
 cd "$(dirname "$0")/.."
 python3 build.py --check
-docker build -q -t detonate-tests tests >/dev/null
+docker build -q -t foretaster-tests tests >/dev/null
 pids=""
 for shard in 0 1 2 3 4; do
-  docker run --rm --network none -v "$PWD:/repo:ro" detonate-tests python3.13 /repo/tests/run_tests.py "$shard/5" &
+  docker run --rm --network none -v "$PWD:/repo:ro" foretaster-tests python3.13 /repo/tests/run_tests.py "$shard/5" &
   pids="$pids $!"
 done
 status=0

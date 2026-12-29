@@ -31,9 +31,9 @@ from pip._vendor.packaging.tags import sys_tags
 from pip._vendor.packaging.utils import InvalidWheelFilename, canonicalize_name, parse_wheel_filename
 
 BASE = os.environ.get("CHAINGUARD_BASE_REVISION", "")
-WORK = Path(os.environ.get("DETONATE_WORK", "/var/tmp/detonate-fetch"))
-OUT = Path(os.environ.get("DETONATE_OUT", "detonate-out"))
-MAX_PACKAGES = int(os.environ.get("DETONATE_MAX_PACKAGES", "200"))
+WORK = Path(os.environ.get("FORETASTER_WORK", "/var/tmp/foretaster-fetch"))
+OUT = Path(os.environ.get("FORETASTER_OUT", "foretaster-out"))
+MAX_PACKAGES = int(os.environ.get("FORETASTER_MAX_PACKAGES", "200"))
 CACHE = WORK / "downloads"
 # Chainguard Checks allows 64 MiB per output and 1 GiB for everything a check reads.
 PARTS, PART_BYTES = 16, 60 * 1024 * 1024
@@ -819,9 +819,9 @@ def main():
     elsewhere = [label(j) for j in jobs if not j["runs_here"]]
     jobs = [j for j in jobs if j["runs_here"]]
     skipped += [{"label": label(j), "file": j["file"], "line": j["line"],
-                 "why": "Split the pull request or raise DETONATE_MAX_PACKAGES."} for j in jobs[MAX_PACKAGES:]]
+                 "why": "Split the pull request or raise FORETASTER_MAX_PACKAGES."} for j in jobs[MAX_PACKAGES:]]
     jobs = jobs[:MAX_PACKAGES]
-    print(f"{len(jobs)} changed package(s) to detonate, {len(skipped)} skipped, "
+    print(f"{len(jobs)} changed package(s) to test, {len(skipped)} skipped, "
           f"{len(elsewhere)} for other platforms")
 
     for lockfile in sorted({j["file"] for j in jobs if "new_id" in j}):
