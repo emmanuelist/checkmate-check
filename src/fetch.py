@@ -23,6 +23,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import yaml
+from pip._vendor.packaging.markers import InvalidMarker, Marker, UndefinedComparison, UndefinedEnvironmentName
+from pip._vendor.packaging.tags import sys_tags
+from pip._vendor.packaging.utils import InvalidWheelFilename, canonicalize_name, parse_wheel_filename
 
 BASE = os.environ.get("CHAINGUARD_BASE_REVISION", "")
 WORK = Path(os.environ.get("DETONATE_WORK", "/var/tmp/detonate-fetch"))
@@ -32,6 +35,9 @@ PARTS, PART_BYTES = 4, 60 * 1024 * 1024
 REGISTRY = "https://registry.npmjs.org/"
 REGISTRY_HOSTS = {"registry.npmjs.org", "registry.yarnpkg.com", "registry.npmjs.com"}
 NODE_LOCKS = {"package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock"}
+PYPI_SIMPLE = "https://pypi.org/simple"
+PYPI_FILES = "files.pythonhosted.org"
+PYTHON_LOCKS = {"uv.lock", "poetry.lock"}
 SAFE_NAME = re.compile(r"^(@[A-Za-z0-9._~-]+/)?[A-Za-z0-9._~-]+$")
 SAFE_VERSION = re.compile(r"^[A-Za-z0-9.+!_-]+$")
 
@@ -214,19 +220,101 @@ def read_yarn_berry(text):
 
 def read_lock(path, text):
     leaf = Path(path).name
-    return (read_pnpm if leaf == "pnpm-lock.yaml" else read_yarn if leaf == "yarn.lock" else read_npm)(text)
+    readers = {"pnpm-lock.yaml": read_pnpm, "yarn.lock": read_yarn, "uv.lock": read_uv, "poetry.lock": read_poetry}
+    return readers.get(leaf, read_npm)(text)
 
 
-def python_packages(path, text):
-    """{name: version} from uv.lock, poetry.lock or pinned requirements."""
-    if path.endswith(".lock"):
-        return {p["name"].lower(): p["version"]
-                for p in tomllib.loads(text).get("package", []) if p.get("version")}
+def applies(marker):
+    """Whether a Python dependency marker holds here. When in doubt, include it."""
+    try:
+        return not marker or Marker(str(marker)).evaluate()
+    except (InvalidMarker, UndefinedComparison, UndefinedEnvironmentName):
+        return True
+
+
+def python_lock(text, describe):
+    """Shared by uv.lock and poetry.lock: both are lists of [[package]] tables."""
+    entries = tomllib.loads(text).get("package", [])
+    starts = [n for n, line in enumerate(text.splitlines(), 1) if line.strip() == "[[package]]"]
+    packages, names = {}, {}
+    for number, entry in enumerate(entries):
+        name = canonicalize_name(entry["name"])
+        source, files, deps = describe(entry)
+        if source is None:
+            continue
+        ident = f"{name}#{number}"
+        names.setdefault(name, []).append(ident)
+        sums = " ".join(sorted(f"{f['file']}:{f.get('hash', '')}" for f in files))
+        packages[ident] = package("", name, entry.get("version", "0"), source, sums, deps, {})
+        # Point at the version, normally two lines below the start of the table.
+        packages[ident].update(files=files, line=starts[number] + 2 if number < len(starts) else 1)
+    for entry in packages.values():
+        found = []
+        for name, version in entry["deps"]:
+            options = names.get(canonicalize_name(name), [])
+            exact = [i for i in options if packages[i]["version"] == version]
+            found += [(name, ident) for ident in (exact or options)[:1]]
+        entry["deps"] = found
+    return packages
+
+
+def read_uv(text):
+    extras = {}
+    data = tomllib.loads(text).get("package", [])
+    for entry in data:
+        extras[entry["name"]] = entry.get("optional-dependencies") or {}
+
+    def describe(entry):
+        source = entry.get("source") or {}
+        if {"virtual", "editable", "directory"} & set(source):
+            return None, [], []
+        files = [{"file": f.get("filename") or urllib.parse.unquote(f.get("url", "").rpartition("/")[2]),
+                  "url": f.get("url"), "hash": f.get("hash", "")} for f in entry.get("wheels") or []]
+        if source.get("registry", "").rstrip("/") == PYPI_SIMPLE:
+            wrong = next((f["url"] for f in files if urllib.parse.urlparse(f["url"] or "").hostname != PYPI_FILES), None)
+            where = ("wrong", wrong or "no address") if files and wrong is not None else ("registry", "")
+        elif "path" in source:
+            where = "file", source["path"]
+        else:
+            where = "other", next(iter(source.values()), "an unknown place")
+        deps = [d for d in entry.get("dependencies") or [] if applies(d.get("marker"))]
+        for dep in list(deps):
+            for extra in dep.get("extra") or []:
+                deps += [d for d in extras.get(dep["name"], {}).get(extra, []) if applies(d.get("marker"))]
+        return where, files, [(d["name"], d.get("version")) for d in deps]
+    return python_lock(text, describe)
+
+
+def read_poetry(text):
+    old_files = tomllib.loads(text).get("metadata", {}).get("files", {})
+
+    def describe(entry):
+        source = entry.get("source") or {}
+        files = [{"file": f["file"], "url": None, "hash": f.get("hash", "")}
+                 for f in entry.get("files") or old_files.get(entry["name"]) or []]
+        kind = source.get("type")
+        if kind == "directory":
+            return None, [], []
+        if not source or source.get("url", "").rstrip("/") == PYPI_SIMPLE:
+            where = "registry", ""
+        else:
+            where = ("file" if kind == "file" else "other"), str(source.get("url"))
+        deps = []
+        for name, wanted in (entry.get("dependencies") or {}).items():
+            choices = wanted if isinstance(wanted, list) else [wanted]
+            if any(not isinstance(c, dict) or c.get("optional") or applies(c.get("markers")) for c in choices):
+                deps.append((name, None))
+        return where, files, deps
+    return python_lock(text, describe)
+
+
+def read_requirements(text):
+    """{name: version} for the pinned lines of a requirements file."""
     pins = {}
     for line in text.splitlines():
         match = re.match(r"^\s*([A-Za-z0-9._-]+)(?:\[[^\]]*\])?\s*==\s*([A-Za-z0-9.+!_-]+)", line)
         if match:
-            pins[re.sub(r"[-_.]+", "-", match[1]).lower()] = match[2]
+            pins[canonicalize_name(match[1])] = match[2]
     return pins
 
 
@@ -257,10 +345,15 @@ def fits(entry):
         entry["limits"] = {}
         if entry["source"][0] == "registry":
             entry["limits"] = json.loads(download(f"{REGISTRY}{entry['name']}/{entry['version']}"))
+    if entry.get("files"):
+        # Only wheels for other systems, such as pywin32. Wheels for other Pythons still count as ours.
+        machine = platform.machine()
+        kinds = [f["file"][:-4].rpartition("-")[2] for f in entry["files"] if f["file"].endswith(".whl")]
+        return not kinds or any(k == "any" or "linux" in k and machine in k for k in kinds)
     return runs_here(entry["limits"])
 
 
-def changed_node(path, base_text, head_text):
+def changed_lock(path, base_text, head_text):
     """One job per package that the pull request adds or alters, also when only the
     checksum or the download address of the same version changed."""
     base = read_lock(path, base_text) if base_text else {}
@@ -269,6 +362,7 @@ def changed_node(path, base_text, head_text):
         return entry["name"], entry["version"], entry["integrity"], entry["source"]
     known = {identity(e) for e in base.values()}
     kept = {(e["name"], e["version"]) for e in head.values()}
+    genuine = {(e["name"], e["version"]): e["integrity"] for e in base.values() if e["source"][0] == "registry"}
     lines = {}
     for number, line in enumerate(head_text.splitlines(), 1):
         lines.setdefault(re.sub(r"""["']|:?\s*[{]?$""", "", line.strip()), number)
@@ -280,8 +374,14 @@ def changed_node(path, base_text, head_text):
         # Compare with the version this one replaces: same place first, then one that went away.
         older = sorted((i for i, e in base.items() if e["name"] == entry["name"]),
                        key=lambda i: (i != ident, (base[i]["name"], base[i]["version"]) in kept))
-        jobs[this] = {"eco": "npm", "name": entry["name"], "new": entry["version"], "file": path,
-                      "line": lines.get(entry["key"].replace('"', "").replace("'", ""), 1), "new_id": ident,
+        was = genuine.get((entry["name"], entry["version"]))
+        if entry["source"][0] == "other" and was is not None:
+            if was and was == entry["integrity"]:
+                continue  # a mirror of the same bytes: the checksum still holds the old content
+            entry["source"] = "moved", entry["source"][1]
+        jobs[this] = {"eco": "pypi" if Path(path).name in PYTHON_LOCKS else "npm", "name": entry["name"], "new": entry["version"], "file": path,
+                      "line": entry.get("line") or lines.get(re.sub("[\"']", "", entry["key"]), 1),
+                      "new_id": ident, "source": entry["source"],
                       "old": base[older[0]]["version"] if older else None,
                       "old_id": older[0] if older else None}
     with ThreadPoolExecutor(8) as pool:
@@ -290,16 +390,15 @@ def changed_node(path, base_text, head_text):
     return list(jobs.values())
 
 
-def changed_python(path, base_text, head_text):
-    base = python_packages(path, base_text) if base_text else {}
+def changed_requirements(path, base_text, head_text):
+    base = read_requirements(base_text) if base_text else {}
     jobs = []
-    for name, version in python_packages(path, head_text).items():
+    for name, version in read_requirements(head_text).items():
         if base.get(name) == version:
             continue
         loose = re.sub(r"-", "[-_.]", re.escape(name).replace(r"\-", "-"))
-        pattern = rf'^name = "{loose}"' if path.endswith(".lock") else rf"^\s*{loose}\b"
         jobs.append({"eco": "pypi", "name": name, "new": version, "old": base.get(name),
-                     "file": path, "line": line_of(head_text, pattern), "runs_here": True})
+                     "file": path, "line": line_of(head_text, rf"^\s*{loose}\b"), "runs_here": True})
     return jobs
 
 
@@ -328,20 +427,30 @@ def matches(data, integrity):
     return True
 
 
-def tarball(entry, rev, lockfile):
+def check_source(entry):
     kind, where = entry["source"]
     if kind == "other":
-        raise Unsupported(f"it does not come from the npm registry ({plain(where)})")
+        raise Unsupported(f"it does not come from the public registry ({plain(where)})")
+    if kind == "moved":
+        raise DownloadFailed(f"this same version came from the public registry before, and now comes from {plain(where)}")
     if kind == "wrong":
         raise DownloadFailed(f"the lockfile gives it the address of something else, {plain(where)}")
     if not (SAFE_NAME.match(entry["name"]) and SAFE_VERSION.match(entry["version"])):
         raise Unsupported("it has an unusual name or version")
-    if kind == "file":
-        path = os.path.normpath(os.path.join(os.path.dirname(lockfile), where))
-        found = git("show", f"{rev}:{path}")
-        if found.returncode:
-            raise Unsupported(f"{path} is not a file in this repository")
-        data = found.stdout
+
+
+def repo_file(rev, lockfile, where):
+    path = os.path.normpath(os.path.join(os.path.dirname(lockfile), where))
+    found = git("show", f"{rev}:{path}")
+    if found.returncode:
+        raise Unsupported(f"{plain(path)} is not a file in this repository")
+    return found.stdout
+
+
+def tarball(entry, rev, lockfile):
+    check_source(entry)
+    if entry["source"][0] == "file":
+        data = repo_file(rev, lockfile, entry["source"][1])
     else:
         leaf = entry["name"].split("/")[-1]
         url = f"{REGISTRY}{entry['name']}/-/{leaf}-{entry['version'].split('+')[0]}.tgz"
@@ -437,19 +546,108 @@ def install(packages, wanted, rev, lockfile, root):
     return folders, problems
 
 
+RANK = {tag: number for number, tag in enumerate(sys_tags())}
+
+
+def wheel(entry, rev, lockfile):
+    """Download the locked wheel that fits this Python. Returns (file name, content)."""
+    check_source(entry)
+    fitting = []
+    for item in entry["files"]:
+        if not item["file"].endswith(".whl"):
+            continue
+        try:
+            name, version, _, tags = parse_wheel_filename(item["file"])
+        except InvalidWheelFilename:
+            raise Unsupported("it has a wheel with an unusual name") from None
+        if name != entry["name"] or str(version) != str(parse_wheel_filename(
+                f"x-{entry['version'].replace('-', '_')}-py3-none-any.whl")[1]):
+            raise DownloadFailed(f"the lockfile gives it the file of something else, {plain(item['file'])}")
+        ranks = [RANK[tag] for tag in tags if tag in RANK]
+        if ranks:
+            fitting.append((min(ranks), item["file"], item))
+    if not fitting:
+        raise Unsupported("there is no ready-built wheel for this Python version")
+    item = min(fitting, key=lambda f: f[:2])[2]
+    digest = item["hash"].removeprefix("sha256:")
+    if entry["source"][0] == "file":
+        data = repo_file(rev, lockfile, entry["source"][1])
+    else:
+        url = item["url"]
+        if not url:  # poetry.lock names the file, PyPI knows its address
+            listing = json.loads(download(f"https://pypi.org/pypi/{entry['name']}/{entry['version']}/json"))
+            url = next((u["url"] for u in listing["urls"] if u["filename"] == item["file"]), None)
+            if not url:
+                raise DownloadFailed(f"PyPI has no file called {plain(item['file'])}")
+        for _ in range(3):
+            data = download(url)
+            if hashlib.sha256(data).hexdigest() == digest:
+                break
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise DownloadFailed("the download does not match the checksum in the lockfile")
+    return item["file"], data
+
+
+PIP = [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+       "--no-compile", "--only-binary=:all:"]
+
+
+def pip(*args):
+    return subprocess.run([*PIP, *args], capture_output=True, text=True, check=False,
+                          env={**os.environ, "PIP_CONFIG_FILE": os.devnull})
+
+
+def install_python(packages, wanted, rev, lockfile, root):
+    """Unpack each wanted package with the exact wheels its lockfile gives it and its
+    dependencies. Unpacking a wheel runs no code from the package."""
+    store = root.parent / (root.name + "-wheels")
+    store.mkdir(parents=True)
+    closures = {}
+    for ident in wanted:
+        seen, queue = [], [ident]
+        while queue:
+            current = queue.pop()
+            if current not in seen and (current == ident or fits(packages[current])):
+                seen.append(current)
+                queue += [target for _, target in packages[current]["deps"]]
+        closures[ident] = seen
+
+    def fetch(ident):
+        try:
+            name, data = wheel(packages[ident], rev, lockfile)
+        except (Unsupported, DownloadFailed) as error:
+            return error
+        (store / name).write_bytes(data)
+        return store / name
+    every = list(dict.fromkeys(i for closure in closures.values() for i in closure))
+    with ThreadPoolExecutor(8) as pool:
+        wheels = dict(zip(every, pool.map(fetch, every)))
+    problems = {i: w for i, w in wheels.items() if isinstance(w, Exception)}
+    folders = {}
+    for number, (ident, closure) in enumerate(closures.items()):
+        if ident in problems:
+            continue
+        folder = root / f"w{number}"
+        result = pip("--no-deps", "--no-index", "--target", str(folder),
+                     *(str(wheels[i]) for i in closure if i not in problems))
+        if result.returncode:
+            problems[ident] = Unsupported("pip could not unpack it for this Python version")
+        else:
+            folders[ident] = folder
+    shutil.rmtree(store)
+    return folders, problems
+
+
 def fetch_python(name, version, dest):
-    """Unpack wheels only. Installing a wheel runs no code from the package."""
-    command = [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--retries", "5",
-               "--no-compile", "--only-binary=:all:", "--target", str(dest), f"{name}=={version}"]
+    """For a requirements file, which does not lock dependencies."""
     for _ in range(3):
-        result = subprocess.run(command, capture_output=True, text=True, check=False,
-                                env={**os.environ, "PIP_CONFIG_FILE": os.devnull})
+        result = pip("--retries", "5", "--target", str(dest), f"{name}=={version}")
         if result.returncode == 0:
             return None
         if "No matching distribution" in result.stderr:
-            return "there is no ready-built wheel for this Python version"
+            return Unsupported("there is no ready-built wheel for this Python version")
         shutil.rmtree(dest, ignore_errors=True)
-    return "pip could not download it"
+    return DownloadFailed("PyPI could not be reached. Run the check again")
 
 
 def main():
@@ -462,15 +660,15 @@ def main():
     jobs, texts, skipped, failed = [], {}, [], 0
     for path in git("ls-files", "-z").stdout.decode().split("\0"):
         leaf = Path(path).name
-        is_node = leaf in NODE_LOCKS
-        if not (is_node or leaf in ("uv.lock", "poetry.lock") or re.match(r"requirements.*\.txt$", leaf)):
+        is_lock = leaf in NODE_LOCKS | PYTHON_LOCKS
+        if not (is_lock or re.match(r"requirements.*\.txt$", leaf)):
             continue
         head_text, base_text = show("HEAD", path), show(BASE, path) if BASE else None
         if head_text is None or head_text == base_text:
             continue
         texts[path] = {"new": head_text, "old": base_text}
         try:
-            jobs += (changed_node if is_node else changed_python)(path, base_text, head_text)
+            jobs += (changed_lock if is_lock else changed_requirements)(path, base_text, head_text)
         except Unsupported as error:
             skipped.append({"label": f"{path}, because {error}", "file": path, "line": 1})
         except Exception as error:  # a lockfile we cannot read must never look like a pass
@@ -486,14 +684,23 @@ def main():
     print(f"{len(jobs)} changed package(s) to detonate, {len(skipped)} skipped, "
           f"{len(elsewhere)} for other platforms")
 
-    for lockfile in sorted({j["file"] for j in jobs if j["eco"] == "npm"}):
+    for lockfile in sorted({j["file"] for j in jobs if "new_id" in j}):
         group = [j for j in jobs if j["file"] == lockfile]
+        setup = install_python if Path(lockfile).name in PYTHON_LOCKS else install
         for side, rev in (("new", "HEAD"), ("old", BASE)):
             wanted = [j[f"{side}_id"] for j in group if j[f"{side}_id"]]
             if not wanted:
                 continue
             root = bundle / side / re.sub(r"\W", "_", lockfile)
-            folders, problems = install(read_lock(lockfile, texts[lockfile][side]), wanted, rev, lockfile, root)
+            packages = read_lock(lockfile, texts[lockfile][side])
+            for job in group if side == "new" else ():
+                packages[job["new_id"]]["source"] = job.pop("source")
+            folders, problems = setup(packages, wanted, rev, lockfile, root)
+            for ident, error in problems.items():
+                if side == "new" and ident not in wanted and isinstance(error, DownloadFailed):
+                    failed += 1
+                    print(f"::error file={plain(lockfile)}::Could not test this file's changes: "
+                          f"{plain(packages[ident]['name'])}: {error}.")
             for job in group:
                 ident = job.pop(f"{side}_id")
                 if ident in folders:
@@ -502,13 +709,14 @@ def main():
                     job[f"{side}_problem"] = str(problems.get(ident, "it was not downloaded"))
                     if side == "new" and isinstance(problems.get(ident), DownloadFailed):
                         job["failed"] = True
-    for number, job in enumerate(j for j in jobs if j["eco"] == "pypi"):
+    for number, job in enumerate(j for j in jobs if Path(j["file"]).name not in NODE_LOCKS | PYTHON_LOCKS):
         for side in ("new", "old"):
             if job[side]:
                 job[f"{side}_path"] = f"{side}/py{number}"
                 problem = fetch_python(job["name"], job[side], bundle / side / f"py{number}")
                 if problem:
-                    job[f"{side}_problem"] = problem
+                    job[f"{side}_problem"] = str(problem)
+                    job["failed"] = side == "new" and isinstance(problem, DownloadFailed)
 
     for job in jobs:
         if job.pop("failed", False):

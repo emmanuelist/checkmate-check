@@ -412,7 +412,9 @@ def main():
             rows.append((title, "not tested", clean(job["new_problem"])))
             continue
         before = set()
-        if job["old"] and not job.get("old_problem"):
+        if job.get("old_problem"):
+            job["old"] = None  # nothing to compare with, so judge it as a new package
+        if job["old"]:
             before, _ = detonate(job, "old", bundle, sink)
         after, note = detonate(job, "new", bundle, sink)
         block, notes = judge(job, after - before)
