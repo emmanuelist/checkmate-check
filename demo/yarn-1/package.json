@@ -1,0 +1,8 @@
+{
+  "name": "demo-yarn1",
+  "private": true,
+  "dependencies": {
+    "semver": "7.6.2",
+    "chalk": "4.1.0"
+  }
+}
