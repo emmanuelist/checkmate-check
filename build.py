@@ -1,4 +1,5 @@
 """Embeds src/*.py in the Check file, so people copy one file. `--check` fails on drift."""
+import re
 import sys
 from pathlib import Path
 
@@ -41,10 +42,11 @@ def indent(name):
     return "\n".join(("      " + line).rstrip() for line in lines)
 
 
+PARTS = int(re.search(r"^PARTS, PART_BYTES = (\d+)", (ROOT / "src/fetch.py").read_text(), re.M)[1])
 text = HEAD.format(
-    outputs="\n".join(f"      part{n}: {{path: detonate-out/part{n}}}" for n in range(4)),
+    outputs="\n".join(f"      part{n}: {{path: detonate-out/part{n}}}" for n in range(PARTS)),
     inputs="\n".join(f"      - path: detonate-in/part{n}\n        from: {{check: fetch, output: part{n}}}"
-                     for n in range(4)),
+                     for n in range(PARTS)),
     fetch=indent("fetch.py"), detonate=indent("detonate.py"))
 if "--check" in sys.argv:
     sys.exit(0 if TARGET.exists() and TARGET.read_text() == text else "Run: python3 build.py")

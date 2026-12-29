@@ -6,12 +6,14 @@ harmless: they do nothing unless HOME is the throwaway folder a sealed run makes
 use reserved .example names, and are never published.
 """
 import hashlib
+import http.server
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import zipfile
 from pathlib import Path
 
@@ -269,6 +271,61 @@ def failed_download_fails_the_check():
         "node_modules/axios": {"version": "1.7.2", "integrity": "sha512-x"}}}))
     commit(repo)
     expect(run_check(repo), 1, r"::error file=package-lock.json.*could not be reached")
+
+
+def import_stage(name):
+    sys.path.insert(0, str(ROOT / "src"))
+    return __import__(name)
+
+
+@case
+def interrupted_downloads_are_retried_and_kept():
+    fetch, asked = import_stage("fetch"), []
+
+    class Server(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", "10")
+            self.end_headers()
+            self.wfile.write(b"0123" if len(asked) == 1 else b"0123456789")  # cut off the first time
+
+        def log_message(self, *args):
+            pass
+    server = http.server.HTTPServer(("127.0.0.1", 0), Server)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    fetch.CACHE = TMP / "cache"
+    for _ in range(2):
+        data = fetch.download_checked(f"http://127.0.0.1:{server.server_port}/a", lambda d: len(d) == 10)
+        assert data == b"0123456789", data
+    assert len(asked) == 2, asked  # one failure, one success, and nothing for the second request
+
+
+@case
+def large_updates_are_shared_split_and_restored():
+    fetch, detonate = import_stage("fetch"), import_stage("detonate")
+    work, same = TMP / "large", os.urandom(300_000)
+    jobs = [{"name": n, "new": "2.0.0", "new_path": f"new/{n}"} for n in ("big", "small")]
+    for side in ("old", "new"):
+        for name, data in (("big", same + side.encode()), ("small", side.encode())):
+            folder = work / "bundle" / side / name
+            folder.mkdir(parents=True)
+            (folder / "own").write_bytes(data)
+            (folder / "dependency").write_bytes(same)  # four copies, to be sent once
+    fetch.OUT, fetch.PART_BYTES = work / "out", 100_000
+    assert fetch.hand_over(work / "bundle", jobs) is None
+    sizes = [(work / f"out/part{n}/data").stat().st_size for n in range(fetch.PARTS)]
+    assert 900_000 < sum(sizes) < 950_000 and max(sizes) <= 100_000, sizes
+    detonate.INPUTS = work / "out"
+    (work / "back").mkdir()
+    detonate.receive(work / "back")
+    (work / "back/old/small/dependency").write_bytes(b"changed by the old version")
+    for path in ("old/big", "new/big", "new/small"):
+        assert (work / "back" / path / "dependency").read_bytes() == same, path
+    assert (work / "back/new/big/own").read_bytes() == same + b"new"
+    fetch.PARTS = 3
+    problem = fetch.hand_over(work / "bundle", jobs)
+    assert re.search(r"too large.*big 2\.0\.0 \(\d+ MB\), small", problem), problem
 
 
 @case

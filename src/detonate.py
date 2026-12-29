@@ -390,14 +390,30 @@ def report(job, level, lines):
           f"When installed or imported, {label} {'; '.join(lines)}. {advice}")
 
 
+def receive(bundle):
+    """Unpack what stage 1 sent, and give every folder its own copy of the files that
+    stage 1 shared, so that one package cannot change the files of another."""
+    with subprocess.Popen(["tar", "-xz", "--no-same-owner", "-C", str(bundle)], stdin=subprocess.PIPE) as tar:
+        for number in range(len(list(INPUTS.glob("part*")))):
+            with (INPUTS / f"part{number}" / "data").open("rb") as part:
+                shutil.copyfileobj(part, tar.stdin, 1024 * 1024)
+    if tar.returncode:
+        raise SystemExit("::error::The packages from the fetch check could not be unpacked")
+    for folder, _, names in os.walk(bundle):
+        for path in (Path(folder, name) for name in names):
+            if not path.is_symlink() and path.stat().st_nlink > 1:
+                copy = path.with_name(path.name + ".detonate-copy")
+                shutil.copy(path, copy)
+                copy.replace(path)
+
+
 def main():
     shutil.rmtree(WORK, ignore_errors=True)
     bundle = WORK / "bundle"
     bundle.mkdir(parents=True)
     os.chmod(WORK, 0o755)
     ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # adopt orphans, so detached processes can be stopped
-    packed = b"".join((INPUTS / f"part{n}" / "data").read_bytes() for n in range(4))
-    subprocess.run(["tar", "-xz", "--no-same-owner", "-C", str(bundle)], input=packed, check=True)
+    receive(bundle)
     plan = json.loads((bundle / "plan.json").read_text())
     rows, blocked = [], 0
     if plan["jobs"]:

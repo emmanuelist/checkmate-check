@@ -5,6 +5,7 @@ old and new version of every package that changed, and hands them to stage 2.
 """
 import base64
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -14,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import tomllib
 import urllib.error
@@ -31,7 +33,9 @@ BASE = os.environ.get("CHAINGUARD_BASE_REVISION", "")
 WORK = Path(os.environ.get("DETONATE_WORK", "/var/tmp/detonate-fetch"))
 OUT = Path(os.environ.get("DETONATE_OUT", "detonate-out"))
 MAX_PACKAGES = int(os.environ.get("DETONATE_MAX_PACKAGES", "200"))
-PARTS, PART_BYTES = 4, 60 * 1024 * 1024
+CACHE = WORK / "downloads"
+# Chainguard Checks allows 64 MiB per output and 1 GiB for everything a check reads.
+PARTS, PART_BYTES = 16, 60 * 1024 * 1024
 REGISTRY = "https://registry.npmjs.org/"
 REGISTRY_HOSTS = {"registry.npmjs.org", "registry.yarnpkg.com", "registry.npmjs.com"}
 NODE_LOCKS = {"package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock"}
@@ -412,10 +416,26 @@ def download(url):
         except urllib.error.HTTPError as error:
             if error.code in (401, 403, 404, 410):
                 raise DownloadFailed(f"the registry answered {error.code}") from None
-        except OSError:
+        except (OSError, http.client.HTTPException):  # unreachable, or cut off partway
             pass
         time.sleep(min(2 ** attempt, 10) / 2)
     raise DownloadFailed("the registry could not be reached. Run the check again")
+
+
+def download_checked(url, good):
+    """Download a file once per run and make sure it is the one the lockfile means."""
+    saved = CACHE / hashlib.sha256(url.encode()).hexdigest()
+    if saved.exists() and good(data := saved.read_bytes()):
+        return data
+    for _ in range(3):
+        data = download(url)
+        if good(data):
+            CACHE.mkdir(parents=True, exist_ok=True)
+            partial = saved.with_suffix(f".{threading.get_ident()}")
+            partial.write_bytes(data)
+            partial.replace(saved)
+            return data
+    raise DownloadFailed("the download does not match the checksum in the lockfile")
 
 
 def matches(data, integrity):
@@ -451,16 +471,12 @@ def tarball(entry, rev, lockfile):
     check_source(entry)
     if entry["source"][0] == "file":
         data = repo_file(rev, lockfile, entry["source"][1])
-    else:
-        leaf = entry["name"].split("/")[-1]
-        url = f"{REGISTRY}{entry['name']}/-/{leaf}-{entry['version'].split('+')[0]}.tgz"
-        for _ in range(3):
-            data = download(url)
-            if matches(data, entry["integrity"]):
-                break
-    if not matches(data, entry["integrity"]):
-        raise DownloadFailed("the download does not match the checksum in the lockfile")
-    return data
+        if not matches(data, entry["integrity"]):
+            raise DownloadFailed("the file does not match the checksum in the lockfile")
+        return data
+    leaf = entry["name"].split("/")[-1]
+    return download_checked(f"{REGISTRY}{entry['name']}/-/{leaf}-{entry['version'].split('+')[0]}.tgz",
+                            lambda data: matches(data, entry["integrity"]))
 
 
 def unpack(data, folder):
@@ -569,23 +585,21 @@ def wheel(entry, rev, lockfile):
     if not fitting:
         raise Unsupported("there is no ready-built wheel for this Python version")
     item = min(fitting, key=lambda f: f[:2])[2]
-    digest = item["hash"].removeprefix("sha256:")
+
+    def good(data):
+        return hashlib.sha256(data).hexdigest() == item["hash"].removeprefix("sha256:")
     if entry["source"][0] == "file":
         data = repo_file(rev, lockfile, entry["source"][1])
-    else:
-        url = item["url"]
-        if not url:  # poetry.lock names the file, PyPI knows its address
-            listing = json.loads(download(f"https://pypi.org/pypi/{entry['name']}/{entry['version']}/json"))
-            url = next((u["url"] for u in listing["urls"] if u["filename"] == item["file"]), None)
-            if not url:
-                raise DownloadFailed(f"PyPI has no file called {plain(item['file'])}")
-        for _ in range(3):
-            data = download(url)
-            if hashlib.sha256(data).hexdigest() == digest:
-                break
-    if hashlib.sha256(data).hexdigest() != digest:
-        raise DownloadFailed("the download does not match the checksum in the lockfile")
-    return item["file"], data
+        if not good(data):
+            raise DownloadFailed("the file does not match the checksum in the lockfile")
+        return item["file"], data
+    url = item["url"]
+    if not url:  # poetry.lock names the file, PyPI knows its address
+        listing = json.loads(download(f"https://pypi.org/pypi/{entry['name']}/{entry['version']}/json"))
+        url = next((u["url"] for u in listing["urls"] if u["filename"] == item["file"]), None)
+        if not url:
+            raise DownloadFailed(f"PyPI has no file called {plain(item['file'])}")
+    return item["file"], download_checked(url, good)
 
 
 PIP = [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
@@ -650,13 +664,51 @@ def fetch_python(name, version, dest):
     return DownloadFailed("PyPI could not be reached. Run the check again")
 
 
+def share_copies(bundle):
+    """Turn identical files into hard links, so that each is sent once. The old and the
+    new version of a package mostly load the same dependencies. Stage 2 undoes this."""
+    sizes = {}
+    for folder, _, names in os.walk(bundle):
+        for name in names:
+            path = Path(folder, name)
+            if not path.is_symlink() and (info := path.stat()).st_size > 1024:
+                sizes.setdefault((info.st_size, info.st_mode), []).append(path)
+    for paths in sizes.values():
+        first = {}
+        for path in paths if len(paths) > 1 else ():
+            with path.open("rb") as source:
+                original = first.setdefault(hashlib.file_digest(source, "sha256").digest(), path)
+            if original is not path:
+                path.unlink()
+                path.hardlink_to(original)
+
+
+def hand_over(bundle, jobs):
+    """Pack everything for stage 2, split over the outputs. Returns a problem or None."""
+    share_copies(bundle)
+    with subprocess.Popen(["tar", "-cz", "-C", str(bundle), "."], stdout=subprocess.PIPE) as tar:
+        for part in range(PARTS):
+            (OUT / f"part{part}").mkdir(parents=True, exist_ok=True)
+            (OUT / f"part{part}" / "data").write_bytes(tar.stdout.read(PART_BYTES))
+        too_large = bool(tar.stdout.read(1))
+        if too_large:
+            tar.kill()
+    if not too_large:
+        return "The changed packages could not be packed" if tar.returncode else None
+
+    def size(job):
+        folder = bundle / job.get("new_path", "missing")
+        return sum(f.lstat().st_size for f in folder.rglob("*") if f.is_file()) // 1_000_000
+    largest = sorted(((size(j), j) for j in jobs), key=lambda s: -s[0])[:3]
+    return (f"The changed packages are too large to test together (over {PARTS * PART_BYTES // 1_000_000} MB "
+            "compressed). Split this pull request. Largest: "
+            + ", ".join(f"{plain(j['name'])} {plain(j['new'])} ({mb} MB)" for mb, j in largest))
+
+
 def main():
     shutil.rmtree(WORK, ignore_errors=True)
     bundle = WORK / "bundle"
     bundle.mkdir(parents=True)
-    for part in range(PARTS):
-        (OUT / f"part{part}").mkdir(parents=True, exist_ok=True)
-
     jobs, texts, skipped, failed = [], {}, [], 0
     for path in git("ls-files", "-z").stdout.decode().split("\0"):
         leaf = Path(path).name
@@ -726,14 +778,10 @@ def main():
     if failed:
         return 1
     (bundle / "plan.json").write_text(json.dumps({"jobs": jobs, "skipped": skipped, "elsewhere": elsewhere}))
-    packed = WORK / "bundle.tgz"
-    subprocess.run(["tar", "-czf", str(packed), "-C", str(bundle), "."], check=True)
-    if packed.stat().st_size > PARTS * PART_BYTES:
-        print("::error::The changed packages are too large to pass to the sealed VM")
+    problem = hand_over(bundle, jobs)
+    if problem:
+        print(f"::error::{problem}")
         return 1
-    with packed.open("rb") as source:
-        for part in range(PARTS):
-            (OUT / f"part{part}" / "data").write_bytes(source.read(PART_BYTES))
     return 0
 
 
