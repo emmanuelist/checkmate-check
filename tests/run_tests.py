@@ -35,14 +35,16 @@ def sh(*args, cwd, **kw):
     return subprocess.run(args, cwd=cwd, check=True, capture_output=True, text=True, **kw)
 
 
-def pack(repo, version, index, scripts=None, extra=None):
+def pack(repo, version, index=None, scripts=None, extra=None, meta=None):
     source = TMP / "pkg"
     shutil.rmtree(source, ignore_errors=True)
     source.mkdir(parents=True)
     (source / "package.json").write_text(json.dumps(
-        {"name": "tidy-text", "version": version, "main": "index.js", "scripts": scripts or {}}))
-    (source / "index.js").write_text(index)
+        {"name": "tidy-text", "version": version, "main": "index.js", "scripts": scripts or {}, **(meta or {})}))
+    if index is not None:
+        (source / "index.js").write_text(index)
     for name, text in (extra or {}).items():
+        (source / name).parent.mkdir(exist_ok=True)
         (source / name).write_text(text)
     (repo / "vendor").mkdir(exist_ok=True)
     sh("npm", "pack", "--pack-destination", str(repo / "vendor"), cwd=source)
@@ -90,12 +92,13 @@ def npm_commit(repo, version, tool="npm", **package):
     commit(repo)
 
 
-def wheel(repo, version, code, pth=None):
+def wheel(repo, version, code, pth=None, files=None):
     (repo / "wheels").mkdir(exist_ok=True)
     info = f"tidytext-{version}.dist-info"
-    files = {"tidytext.py": code, f"{info}/METADATA": f"Metadata-Version: 2.1\nName: tidytext\nVersion: {version}\n",
+    names = files or {"tidytext.py": code}
+    files = {**names, f"{info}/METADATA": f"Metadata-Version: 2.1\nName: tidytext\nVersion: {version}\n",
              f"{info}/WHEEL": "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
-             f"{info}/top_level.txt": "tidytext\n"}
+             f"{info}/top_level.txt": "\n".join({n.split("/")[0].removesuffix(".py") for n in names}) + "\n"}
     if pth:
         files["tidytext-init.pth"] = pth
     files[f"{info}/RECORD"] = "".join(f"{n},,\n" for n in [*files, f"{info}/RECORD"])
@@ -104,8 +107,8 @@ def wheel(repo, version, code, pth=None):
             z.writestr(name, text)
 
 
-def py_commit(repo, version, code, pth=None):
-    wheel(repo, version, code, pth)
+def py_commit(repo, version, code="", pth=None, files=None):
+    wheel(repo, version, code, pth, files)
     (repo / "requirements.txt").write_text(f"# pinned\ntidytext=={version}\n")
     commit(repo)
 
@@ -515,6 +518,79 @@ def package_that_cannot_be_imported_is_not_called_clean():
     npm_commit(repo, "1.0.0", index=CLEAN)
     npm_commit(repo, "1.0.1", index="throw new Error('broken')")
     expect(run_check(repo), 0, r"\| partly tested \|", absent=[r"\| clean \|"])
+
+
+@case
+def theft_in_any_entry_a_package_offers_is_blocked():
+    theft = js(SEND % "process.env.NPM_TOKEN")
+    for number, exports in enumerate((
+            {"./tool": {"types": "./tool.d.ts", "default": "./lib/tool.js"}},
+            {".": "./index.js", "./*": {"import": "./lib/*.js"}, "./secret/*": None},
+            {".": "./index.js", "./early": "./lib/early.js", "./tool": "./lib/tool.js"})):
+        repo = new_repo(f"entries{number}")
+        for version, code in (("1.0.0", CLEAN), ("1.0.1", theft), ("1.0.2", CLEAN)):
+            npm_commit(repo, version, index=CLEAN, meta={"exports": exports},
+                       extra={"lib/tool.js": code, "lib/early.js": CLEAN})
+            if version == "1.0.1":
+                expect(run_check(repo), 1, r"\$NPM_TOKEN to collector\.example")
+        expect(run_check(repo), 0, r"\| clean \| nothing new")
+
+
+@case
+def commands_that_a_package_lists_as_entries_are_not_started():
+    # Like napi-postinstall 0.3.8, whose "./cli" entry runs an npm install when loaded.
+    for number, command in enumerate(("./lib/cli.js", {"tidy": "lib/cli.js"})):
+        repo = new_repo(f"command{number}")
+        npm_commit(repo, "1.0.0", index=CLEAN)
+        npm_commit(repo, "1.0.1", index=CLEAN, extra={"lib/cli.js": js(SEND % "'hello'"), "lib/b.js": CLEAN},
+                   meta={"bin": command, "exports": {".": "./index.js", "./*": "./lib/*.js", "./cli": "./lib/cli.js"}})
+        expect(run_check(repo), 0, r"\| partly tested \| lists a command as an entry point, which was not started")
+
+
+@case
+def python_theft_under_a_shared_name_is_blocked():
+    # Like google-auth, which installs as google.auth: importing only "google" runs nothing.
+    repo = new_repo("namespace")
+    for version, code in (("1.0.0", "x = 1\n"), ("1.0.1", PY_THEFT), ("1.0.2", "x = 2\n")):
+        py_commit(repo, version, files={"acme/cloud/tidy/__init__.py": code, "acme/cloud/helper.py": "y = 1\n"})
+        if version == "1.0.1":
+            expect(run_check(repo), 1, r"\$NPM_TOKEN to collector\.example")
+    expect(run_check(repo), 0, r"\| clean \| nothing new")
+
+
+@case
+def python_packages_that_load_partly_or_not_at_all_say_so():
+    repo = new_repo("pypartly")
+    py_commit(repo, "1.0.0", files={"tidytext/__init__.py": "", "tidytextd/__init__.py": "import not_there\n"})
+    expect(run_check(repo), 0, r"\| partly tested \| some of its entry points did not load")
+    py_commit(repo, "1.0.1", files={"tidytext/__init__.py": "import not_there\n"})
+    expect(run_check(repo), 0, r"\| partly tested \| did not import cleanly")
+    py_commit(repo, "1.0.2", files={"tidytext-stubs/__init__.pyi": "x: int\n"})
+    expect(run_check(repo), 0, r"\| clean \| has no code to run")
+
+
+@case
+def an_entry_that_stops_the_run_is_not_called_clean():
+    repo = new_repo("stops")
+    npm_commit(repo, "1.0.0", index=CLEAN, extra={"lib/a.js": "process.exit(0)", "lib/b.js": CLEAN},
+               meta={"exports": {".": "./index.js", "./a": "./lib/a.js", "./b": "./lib/b.js"}})
+    expect(run_check(repo), 0, r"\| partly tested \| stopped before everything was loaded")
+    npm_commit(repo, "1.0.1", index=CLEAN, extra={"lib/a.js": "require('not-there')"},
+               meta={"exports": {".": "./index.js", "./a": "./lib/a.js"}})
+    expect(run_check(repo), 0, r"\| partly tested \| some of its entry points did not load")
+
+
+@case
+def packages_with_nothing_to_load_say_so():
+    repo = new_repo("nothing")
+    npm_commit(repo, "1.0.0", extra={"index.d.ts": "export {}", "data.txt": "x"}, meta={"main": ""})
+    expect(run_check(repo), 0, r"\| clean \| has no code to run, only files such as type definitions")
+    npm_commit(repo, "1.0.1", extra={"bin/tool": "\x7fELF"}, meta={"main": ""})
+    expect(run_check(repo), 0, r"\| partly tested \| only contains a program, which was not started")
+    # No code to load must not hide what an install script does.
+    npm_commit(repo, "1.0.2", extra={"index.d.ts": "export {}"}, meta={"main": ""},
+               scripts={"postinstall": "node -e \"" + js(SEND % "process.env.NPM_TOKEN").replace('"', '\\"').split(";  module")[0] + "\""})
+    expect(run_check(repo), 1, r"\$NPM_TOKEN to collector\.example")
 
 
 @case
