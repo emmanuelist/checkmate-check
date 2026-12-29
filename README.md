@@ -14,6 +14,8 @@ We wrote that `tidy-text` package ourselves to test the Check. It is harmless an
 
 You need Chainguard Checks turned on (`chainctl develop init`) and the Chainguard App installed on the repository. Detonate is one file with no secrets and no settings to fill in.
 
+If the App is limited to selected repositories, add this one in the [App's settings on GitHub](https://github.com/settings/installations). Until you do, no check appears on your pull requests. After adding it, push a new commit to start the first run.
+
 If your checks are in `.chainguard/ci/`, or you have none yet:
 
 ```sh
