@@ -40,7 +40,7 @@ To stop a merge when it fails, make `Chainguard Checks (presubmit)` a required s
 | Ecosystem | Files |
 |---|---|
 | npm | `package-lock.json` and `npm-shrinkwrap.json` (npm 7+), `pnpm-lock.yaml` (pnpm 8+), `yarn.lock` (Yarn 1 and 4) |
-| Python | `uv.lock`, `poetry.lock`, and lines pinned with `==` in `requirements*.txt` |
+| Python | `uv.lock`, `poetry.lock`, and lines pinned with `==` in requirements files: `requirements*.txt`, `*requirements.txt`, `.txt` files in a `requirements` folder, and any file these include with `-r` or `-c` |
 
 It finds these files anywhere in the repository and tests only the packages that changed, including indirect dependencies.
 
