@@ -1,0 +1,105 @@
+# Detonate
+
+Detonate is a [Chainguard Check](https://www.chainguard.dev) that runs every npm and PyPI package a pull request adds or updates, inside a sealed VM full of fake credentials. If the update steals them, the pull request fails.
+
+A vulnerability scanner knows about packages that someone has already reported. Detonate looks at what the new version does, so it can also catch a theft that nobody has reported yet.
+
+This is what a failure looks like, on the changed line of the lockfile:
+
+> When installed or imported, tidy-text 1.0.1 sends a fake credential we planted: ~/.npmrc to collector.example; reads a credential file: ~/.npmrc; contacts collector.example. Remove this package unless you can explain this.
+
+We wrote that `tidy-text` package ourselves to test the Check. It is harmless and was never published.
+
+## Add it to your repository
+
+You need Chainguard Checks turned on (`chainctl develop init`) and the Chainguard App installed on the repository. Detonate is one file with no secrets and no settings to fill in.
+
+If your checks are in `.chainguard/ci/`, or you have none yet:
+
+```sh
+mkdir -p .chainguard/ci
+curl -fsSL https://raw.githubusercontent.com/emmanuelist/checkmate-check/main/.chainguard/ci/detonate.yaml \
+  -o .chainguard/ci/detonate.yaml
+```
+
+If you have a `.chainguard/ci.yaml` file, put it next to that file instead:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/emmanuelist/checkmate-check/main/.chainguard/ci/detonate.yaml \
+  -o .chainguard/detonate.yaml
+```
+
+Run `chainctl checks validate`, then open a pull request with the new file. The Check passes and says "no package changes in this pull request". It starts testing with the next pull request that changes a lockfile.
+
+To stop a merge when it fails, make `Chainguard Checks (presubmit)` a required status check on your default branch.
+
+## What it reads
+
+| Ecosystem | Files |
+|---|---|
+| npm | `package-lock.json` and `npm-shrinkwrap.json` (npm 7+), `pnpm-lock.yaml` (pnpm 8+), `yarn.lock` (Yarn 1 and 4) |
+| Python | `uv.lock`, `poetry.lock`, and lines pinned with `==` in `requirements*.txt` |
+
+It finds these files anywhere in the repository and tests only the packages that changed, including indirect dependencies.
+
+## How it works
+
+1. **`fetch` has network access and runs no package code.** It compares the lockfiles with the base branch, then downloads the old and the new version of each changed package. Downloads are checked against the lockfile's checksums where it has usable ones.
+2. **`packages` runs the code and has no network access.** It runs install scripts and then imports the package, first the old version and then the new one. A local stand-in answers every DNS, HTTP and HTTPS request and records what was sent.
+
+Comparing with the old version keeps normal behaviour quiet. A package that always contacted a server is not reported for it. One that starts to is.
+
+| Result | When |
+|---|---|
+| **Fails** | The new version sends a fake credential, reads a credential file, or writes to a file that runs code later, such as `~/.bashrc` or a Git hook |
+| **Fails** | An update contacts a server that the old version did not |
+| **Fails** | A lockfile entry points at another package's file, a checksum does not match, or a package cannot be downloaded |
+| **Warns** | A package that is new to the project contacts a server, or a package starts a tool such as `curl` |
+| **Partly tested** | Some of the package's code did not load. The summary says why |
+| **Not tested** | The package cannot be tested, such as a Git dependency. The summary says why |
+
+The fake credentials cover npm, PyPI, GitHub, AWS, Anthropic, Docker and SSH. They are new for every run and never worked anywhere.
+
+## How well it works
+
+- **False alarms: 0 in 928 real updates.** We compared popular npm and PyPI packages, and their dependencies, between May 15 and December 20, 2026. 869 were clean and 59 were partly tested. A few packages appear more than once. An earlier version wrongly blocked one of these updates, and we fixed the cause before the final run.
+- **Attacks:** the tests block thefts from install scripts, imports, secondary entry points and Python `.pth` files. We wrote these ourselves. We have not yet measured Detonate against copies of real attacks.
+- **Time:** a pull request with 13 changed packages took 1 minute 22 seconds on Chainguard Checks. 200 packages took about 12 minutes to test on a laptop.
+
+## What it does not catch
+
+- **Code that waits.** Each step runs for at most 20 seconds, so a package that acts later, or only on a certain date, gets through.
+- **Code that notices the sandbox** and behaves.
+- **Code that only runs when you call it.** Detonate installs and imports packages. It does not call their functions or start their command-line tools.
+- **npm packages without an `exports` list** only have their main entry loaded.
+- **Packages built for other systems.** Checks usually run on arm64 Linux, so a Windows, macOS or x86-only build is listed as not tested.
+- **Python packages without a ready-built wheel**, Git dependencies and npm 6 lockfiles are reported as not tested.
+- **Dependencies of `requirements.txt` packages** are not pinned there, so the latest versions are used. Lines without `==` are not tested and not reported.
+
+Replacing a registry release with a Git fork of the same version fails the Check, even when you mean to do it.
+
+Detonate is one layer. Keep your vulnerability scanner and your lockfile reviews.
+
+## Settings
+
+Both are optional. Add them under `vars:` in the check they belong to.
+
+| Variable | Check | Default | What it does |
+|---|---|---|---|
+| `DETONATE_MAX_PACKAGES` | `fetch` | `200` | The most packages to test in one pull request. The rest are listed as not tested. If you raise it, raise `timeout` on `packages` too |
+| `DETONATE_SECONDS` | `packages` | `20` | How long each install script or import may run |
+
+## Work on it
+
+`src/fetch.py` and `src/detonate.py` are the two stages. `build.py` puts them into the one file you copy, so run it after every change:
+
+```sh
+python3 build.py
+tests/run.sh
+```
+
+The tests need Docker. They run both stages from start to finish in containers with no network access. The packages that steal are harmless: they use fake credentials, only act inside the test, and are never published.
+
+## Licence
+
+[Apache 2.0](LICENSE)
