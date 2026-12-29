@@ -454,7 +454,20 @@ def detonate(job, side, bundle, sink):
     return seen | more, note
 
 
+def outside(job, side, bundle):
+    """{name: address} of the dependencies that npm would take from Git or a web address. npm
+    runs their scripts while installing, and stage 1 does not download them."""
+    manifest = bundle / job[f"{side}_path"] / "package.json"
+    if job["eco"] != "npm" or not manifest.exists():
+        return {}
+    meta = json.loads(manifest.read_text())
+    wanted = {**(meta.get("dependencies") or {}), **(meta.get("optionalDependencies") or {})}
+    return {name: spec for name, spec in wanted.items()
+            if re.search("[:/]", str(spec)) and not str(spec).startswith("npm:")}
+
+
 TEXT = {
+    "outside": "depends on code from outside the npm registry, which was not tested: {}",
     "secret-sent": "sends a fake credential we planted: {}",
     "secret-read": "reads a credential file: {}",
     "persist": "writes to a file that runs code later: {}",
@@ -467,8 +480,9 @@ ORDER = list(TEXT)
 def judge(job, added):
     """Split new behaviour into problems that block and notes that do not."""
     block, notes = [], []
+    update = job["old"] or job.get("via")  # a package that an update brings in is part of that update
     for kind, detail in sorted(added, key=lambda f: (ORDER.index(f[0]), f[1])):
-        serious = kind in ("secret-sent", "secret-read", "persist") or (kind == "contact" and job["old"])
+        serious = kind in ("secret-sent", "secret-read", "persist") or (kind in ("contact", "outside") and update)
         (block if serious else notes).append(TEXT[kind].format(clean(detail)))
     return block, notes
 
@@ -479,6 +493,9 @@ def report(job, level, lines):
         fix = f"Go back to {clean(job['name'])} {clean(job['old'])}, which did not do this."
     elif job["old"]:
         fix = "The version is the same but its contents changed. Restore the old lockfile entry."
+    elif via := job.get("via"):
+        fix = (f"{clean(via['name'])} {clean(via['new'])} brought it in. "
+               f"Go back to {clean(via['name'])} {clean(via['old'])}, unless you can explain this.")
     else:
         fix = "Remove this package unless you can explain this."
     advice = fix if level == "error" else "Check that you expect this."
@@ -523,13 +540,16 @@ def main():
                   f"Not tested: {clean(job['name'])} {clean(job['new'])}. {clean(job['new_problem'])}")
             rows.append((title, "not tested", clean(job["new_problem"])))
             continue
-        before = set()
+        before, known = set(), {}
         if job.get("old_problem"):
             job["old"] = None  # nothing to compare with, so judge it as a new package
         if job["old"]:
+            known = outside(job, "old", bundle)
             before, _ = detonate(job, "old", bundle, sink)
+        added = {("outside", f"{name} ({spec})")
+                 for name, spec in outside(job, "new", bundle).items() if name not in known}
         after, note = detonate(job, "new", bundle, sink)
-        block, notes = judge(job, after - before)
+        block, notes = judge(job, added | after - before)
         if block:
             blocked += 1
             report(job, "error", block + notes)

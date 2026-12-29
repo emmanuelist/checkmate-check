@@ -391,7 +391,20 @@ def changed_lock(path, base_text, head_text):
     with ThreadPoolExecutor(8) as pool:
         for job, here in zip(jobs.values(), pool.map(lambda j: fits(head[j["new_id"]]), jobs.values())):
             job["runs_here"] = here
+    trace_arrivals(jobs.values(), head)
     return list(jobs.values())
+
+
+def trace_arrivals(jobs, head):
+    """Note which update brought in each new package, also through other new packages."""
+    arrived = {j["new_id"]: j for j in jobs if not j["old"]}
+    queue = [(j["new_id"], j) for j in jobs if j["old"]]
+    while queue:
+        ident, update = queue.pop(0)
+        for _, target in head[ident]["deps"]:
+            if target in arrived:
+                arrived.pop(target)["via"] = {k: update[k] for k in ("name", "old", "new")}
+                queue.append((target, update))
 
 
 def changed_requirements(path, base_text, head_text):

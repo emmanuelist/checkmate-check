@@ -52,9 +52,10 @@ Comparing with the old version keeps normal behaviour quiet. A package that alwa
 | Result | When |
 |---|---|
 | **Fails** | The new version sends a fake credential, reads a credential file, or writes to a file that runs code later, such as `~/.bashrc` or a Git hook |
-| **Fails** | An update contacts a server that the old version did not |
+| **Fails** | An update contacts a server that the old version did not, or brings in a new package that contacts one |
+| **Fails** | An npm update starts to depend on code from Git or a web address instead of the registry |
 | **Fails** | A lockfile entry points at another package's file, a checksum does not match, or a package cannot be downloaded |
-| **Warns** | A package that is new to the project contacts a server, or a package starts a tool such as `curl` |
+| **Warns** | A package you add yourself contacts a server or depends on code from outside the registry, or a package starts a tool such as `curl` |
 | **Partly tested** | Some of the package's code did not load. The summary says why |
 | **Not tested** | The package cannot be tested, such as a Git dependency. The summary says why |
 
@@ -63,8 +64,22 @@ The fake credentials cover npm, PyPI, GitHub, AWS, Anthropic, Docker and SSH. Th
 ## How well it works
 
 - **False alarms: 0 in 928 real updates.** We compared popular npm and PyPI packages, and their dependencies, between May 15 and December 20, 2026. 869 were clean and 59 were partly tested. A few packages appear more than once. An earlier version wrongly blocked one of these updates, and we fixed the cause before the final run.
-- **Attacks:** the tests block thefts from install scripts, imports, secondary entry points and Python `.pth` files. We wrote these ourselves. We have not yet measured Detonate against copies of real attacks.
+- **Attacks we wrote ourselves:** the tests block thefts from install scripts, imports, secondary entry points and Python `.pth` files.
+- **Copies of real attacks: 3 of 4 blocked.** See below.
 - **Time:** a pull request with 13 changed packages took 1 minute 22 seconds on Chainguard Checks. 200 packages took about 12 minutes to test on a laptop.
+
+### Copies of real attacks
+
+We rebuilt four malicious releases from 2026 using public write-ups. The copies are harmless and are part of the [tests](tests/run_tests.py): they act only on fake credentials inside the test, and they download nothing.
+
+| Real release | How it got in | Result |
+|---|---|---|
+| [axios 1.14.1](https://www.elastic.co/security-labs/threat-command/axios-one-rat-to-rule-them-all) | It added a new dependency. That package's install script fetched a program, then deleted itself | **Blocked**: the new package contacts a server |
+| [litellm 1.82.8](https://www.stepsecurity.io/blog/litellm-credential-stealer-hidden-in-pypi-wheel) | A `.pth` file started a hidden process whenever Python started. It encrypted what it stole | **Blocked**: it reads credential files, contacts a server and installs a background service |
+| [TanStack packages, May 2026](https://tanstack.com/blog/npm-supply-chain-compromise-postmortem) | It added an optional dependency from a Git commit, whose scripts run at install | **Blocked**: the update depends on code from outside the registry. Detonate does not run that code |
+| [litellm 1.82.7](https://www.stepsecurity.io/blog/litellm-credential-stealer-hidden-in-pypi-wheel) | The same theft as 1.82.8, inside the proxy module. It ran when the proxy was imported or started | **Missed** |
+
+Our first version blocked only litellm 1.82.8. The axios and TanStack copies got through, so we changed the Check, and these results are for the changed version. That makes them a record of what we fixed, not a prediction for attacks we have not seen.
 
 ## What it does not catch
 
@@ -72,6 +87,7 @@ The fake credentials cover npm, PyPI, GitHub, AWS, Anthropic, Docker and SSH. Th
 - **Code that notices the sandbox** and behaves.
 - **Code that only runs when you call it.** Detonate installs and imports packages. It does not call their functions or start their command-line tools.
 - **npm packages without an `exports` list** only have their main entry loaded.
+- **Python modules inside a package** are loaded only if importing the package loads them. This is how the litellm 1.82.7 copy gets through.
 - **Packages built for other systems.** Checks usually run on arm64 Linux, so a Windows, macOS or x86-only build is listed as not tested.
 - **Python packages without a ready-built wheel**, Git dependencies and npm 6 lockfiles are reported as not tested.
 - **Dependencies of `requirements.txt` packages** are not pinned there, so the latest versions are used. Lines without `==` are not tested and not reported.
