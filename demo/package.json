@@ -1,0 +1,8 @@
+{
+  "name": "demo-app",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "tidy-text": "file:vendor/tidy-text-1.0.2.tgz"
+  }
+}
