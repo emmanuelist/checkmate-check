@@ -21,10 +21,10 @@ import threading
 import time
 from pathlib import Path
 
-INPUTS = Path(os.environ.get("DETONATE_IN", "detonate-in"))
-WORK = Path(os.environ.get("DETONATE_WORK", "/var/tmp/detonate-run"))
+INPUTS = Path(os.environ.get("FORETASTER_IN", "foretaster-in"))
+WORK = Path(os.environ.get("FORETASTER_WORK", "/var/tmp/foretaster-run"))
 RUN_UID = 65532
-RUN_SECONDS = int(os.environ.get("DETONATE_SECONDS", "20"))
+RUN_SECONDS = int(os.environ.get("FORETASTER_SECONDS", "20"))
 LINGER = 1.5  # keep the process alive so that background threads show themselves
 DOWNLOADERS = {"curl", "wget", "nc", "ncat", "bun", "deno", "ssh", "scp"}
 PERSIST = re.compile(
@@ -95,7 +95,7 @@ class Sinkhole:
         self.certs.mkdir(parents=True)
         self.ca = self.certs / "ca.pem"
         self._openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-                      "-nodes", "-days", "2", "-subj", "/CN=Detonate sinkhole",
+                      "-nodes", "-days", "2", "-subj", "/CN=Foretaster sinkhole",
                       "-addext", "keyUsage=critical,keyCertSign,cRLSign",
                       "-keyout", self.certs / "ca.key", "-out", self.ca)
         self.contexts = {}
@@ -416,7 +416,7 @@ def python_modules(tree, name):
     return list(dict.fromkeys(modules)), code
 
 
-def detonate(job, side, bundle, sink):
+def taste(job, side, bundle, sink):
     """Everything one version does at install and at import. Returns (behaviour, note)."""
     tree = bundle / job[f"{side}_path"]
     if job["eco"] == "pypi":
@@ -515,7 +515,7 @@ def receive(bundle):
     for folder, _, names in os.walk(bundle):
         for path in (Path(folder, name) for name in names):
             if not path.is_symlink() and path.stat().st_nlink > 1:
-                copy = path.with_name(path.name + ".detonate-copy")
+                copy = path.with_name(path.name + ".foretaster-copy")
                 shutil.copy(path, copy)
                 copy.replace(path)
 
@@ -545,10 +545,10 @@ def main():
             job["old"] = None  # nothing to compare with, so judge it as a new package
         if job["old"]:
             known = outside(job, "old", bundle)
-            before, _ = detonate(job, "old", bundle, sink)
+            before, _ = taste(job, "old", bundle, sink)
         added = {("outside", f"{name} ({spec})")
                  for name, spec in outside(job, "new", bundle).items() if name not in known}
-        after, note = detonate(job, "new", bundle, sink)
+        after, note = taste(job, "new", bundle, sink)
         block, notes = judge(job, added | after - before)
         if block:
             blocked += 1
@@ -566,10 +566,10 @@ def main():
               f"{f' and {len(group) - 10} more' if len(group) > 10 else ''}. {clean(why)}")
     print("::sandbox-summary::")
     if not rows and not plan["skipped"] and not plan["elsewhere"]:
-        print("### Detonate: no package changes in this pull request")
+        print("### Foretaster: no package changes in this pull request")
     else:
         clear = sum(row[1] == "clean" for row in rows)
-        print(f"### Detonate: {blocked} of {len(rows)} changed package(s) blocked, {clear} clean\n")
+        print(f"### Foretaster: {blocked} of {len(rows)} changed package(s) blocked, {clear} clean\n")
         print("| Package | Result | What it did |\n|---|---|---|")
         for row in rows:
             print("| " + " | ".join(cell.replace("|", "/") for cell in row) + " |")

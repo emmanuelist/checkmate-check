@@ -1,8 +1,10 @@
-# Detonate
+# Foretaster
 
-Detonate is a [Chainguard Check](https://www.chainguard.dev) that runs every npm and PyPI package a pull request adds or updates, inside a sealed VM full of fake credentials. If the update steals them, the pull request fails.
+Kings had someone taste their food first. Foretaster does that for your packages.
 
-A vulnerability scanner knows about packages that someone has already reported. Detonate looks at what the new version does, so it can also catch a theft that nobody has reported yet.
+It is a [Chainguard Check](https://www.chainguard.dev) that runs every npm and PyPI package a pull request adds or updates, inside a sealed VM full of fake credentials. If the update steals them, the pull request fails.
+
+A vulnerability scanner knows about packages that someone has already reported. Foretaster looks at what the new version does, so it can also catch a theft that nobody has reported yet.
 
 This is what a failure looks like, on the changed line of the lockfile:
 
@@ -12,7 +14,7 @@ We wrote that `tidy-text` package ourselves to test the Check. It is harmless an
 
 ## Add it to your repository
 
-You need Chainguard Checks turned on (`chainctl develop init`) and the Chainguard App installed on the repository. Detonate is one file with no secrets and no settings to fill in.
+You need Chainguard Checks turned on (`chainctl develop init`) and the Chainguard App installed on the repository. Foretaster is one file with no secrets and no settings to fill in.
 
 If the App is limited to selected repositories, add this one in the [App's settings on GitHub](https://github.com/settings/installations). Until you do, no check appears on your pull requests. After adding it, push a new commit to start the first run.
 
@@ -20,15 +22,15 @@ If your checks are in `.chainguard/ci/`, or you have none yet:
 
 ```sh
 mkdir -p .chainguard/ci
-curl -fsSL https://raw.githubusercontent.com/emmanuelist/checkmate-check/main/.chainguard/ci/detonate.yaml \
-  -o .chainguard/ci/detonate.yaml
+curl -fsSL https://raw.githubusercontent.com/emmanuelist/foretaster/main/.chainguard/ci/foretaster.yaml \
+  -o .chainguard/ci/foretaster.yaml
 ```
 
 If you have a `.chainguard/ci.yaml` file, put it next to that file instead:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/emmanuelist/checkmate-check/main/.chainguard/ci/detonate.yaml \
-  -o .chainguard/detonate.yaml
+curl -fsSL https://raw.githubusercontent.com/emmanuelist/foretaster/main/.chainguard/ci/foretaster.yaml \
+  -o .chainguard/foretaster.yaml
 ```
 
 Run `chainctl checks validate`, then open a pull request with the new file. The Check passes and says "no package changes in this pull request". It starts testing with the next pull request that changes a lockfile.
@@ -78,7 +80,7 @@ We rebuilt four malicious releases from 2026 using public write-ups. The copies 
 |---|---|---|
 | [axios 1.14.1](https://www.elastic.co/security-labs/threat-command/axios-one-rat-to-rule-them-all) | It added a new dependency. That package's install script fetched a program, then deleted itself | **Blocked**: the new package contacts a server |
 | [litellm 1.82.8](https://www.stepsecurity.io/blog/litellm-credential-stealer-hidden-in-pypi-wheel) | A `.pth` file started a hidden process whenever Python started. It encrypted what it stole | **Blocked**: it reads credential files, contacts a server and installs a background service |
-| [TanStack packages, May 2026](https://tanstack.com/blog/npm-supply-chain-compromise-postmortem) | It added an optional dependency from a Git commit, whose scripts run at install | **Blocked**: the update depends on code from outside the registry. Detonate does not run that code |
+| [TanStack packages, May 2026](https://tanstack.com/blog/npm-supply-chain-compromise-postmortem) | It added an optional dependency from a Git commit, whose scripts run at install | **Blocked**: the update depends on code from outside the registry. Foretaster does not run that code |
 | [litellm 1.82.7](https://www.stepsecurity.io/blog/litellm-credential-stealer-hidden-in-pypi-wheel) | The same theft as 1.82.8, inside the proxy module. It ran when the proxy was imported or started | **Missed** |
 
 Our first version blocked only litellm 1.82.8. The axios and TanStack copies got through, so we changed the Check, and these results are for the changed version. That makes them a record of what we fixed, not a prediction for attacks we have not seen.
@@ -87,7 +89,7 @@ Our first version blocked only litellm 1.82.8. The axios and TanStack copies got
 
 - **Code that waits.** Each step runs for at most 20 seconds, so a package that acts later, or only on a certain date, gets through.
 - **Code that notices the sandbox** and behaves.
-- **Code that only runs when you call it.** Detonate installs and imports packages. It does not call their functions or start their command-line tools.
+- **Code that only runs when you call it.** Foretaster installs and imports packages. It does not call their functions or start their command-line tools.
 - **npm packages without an `exports` list** only have their main entry loaded.
 - **Python modules inside a package** are loaded only if importing the package loads them. This is how the litellm 1.82.7 copy gets through.
 - **Packages built for other systems.** Checks usually run on arm64 Linux, so a Windows, macOS or x86-only build is listed as not tested.
@@ -96,7 +98,7 @@ Our first version blocked only litellm 1.82.8. The axios and TanStack copies got
 
 Replacing a registry release with a Git fork of the same version fails the Check, even when you mean to do it.
 
-Detonate is one layer. Keep your vulnerability scanner and your lockfile reviews.
+Foretaster is one layer. Keep your vulnerability scanner and your lockfile reviews.
 
 ## Settings
 
@@ -104,12 +106,12 @@ Both are optional. Add them under `vars:` in the check they belong to.
 
 | Variable | Check | Default | What it does |
 |---|---|---|---|
-| `DETONATE_MAX_PACKAGES` | `fetch` | `200` | The most packages to test in one pull request. The rest are listed as not tested. If you raise it, raise `timeout` on `packages` too |
-| `DETONATE_SECONDS` | `packages` | `20` | How long each install script or import may run |
+| `FORETASTER_MAX_PACKAGES` | `fetch` | `200` | The most packages to test in one pull request. The rest are listed as not tested. If you raise it, raise `timeout` on `packages` too |
+| `FORETASTER_SECONDS` | `packages` | `20` | How long each install script or import may run |
 
 ## Work on it
 
-`src/fetch.py` and `src/detonate.py` are the two stages. `build.py` puts them into the one file you copy, so run it after every change:
+`src/fetch.py` and `src/taste.py` are the two stages. `build.py` puts them into the one file you copy, so run it after every change:
 
 ```sh
 python3 build.py
