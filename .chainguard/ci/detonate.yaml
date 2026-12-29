@@ -59,6 +59,7 @@ checks:
 
       import yaml
       from pip._vendor.packaging.markers import InvalidMarker, Marker, UndefinedComparison, UndefinedEnvironmentName
+      from pip._vendor.packaging.requirements import InvalidRequirement, Requirement
       from pip._vendor.packaging.tags import sys_tags
       from pip._vendor.packaging.utils import InvalidWheelFilename, canonicalize_name, parse_wheel_filename
 
@@ -75,7 +76,9 @@ checks:
       PYPI_SIMPLE = "https://pypi.org/simple"
       PYPI_FILES = "files.pythonhosted.org"
       PYTHON_LOCKS = {"uv.lock", "poetry.lock"}
-      REQUIREMENTS = re.compile(r"requirements.*\.txt$")
+      # requirements-dev.txt, dev-requirements.txt, requirements/base.txt
+      REQUIREMENTS = re.compile(r"requirements[^/]*(/.*)?\.txt$")
+      INCLUDE = re.compile(r"(?:-[rc]\s*|--(?:requirement|constraint)[\s=]\s*)(.+)")
       SAFE_NAME = re.compile(r"^(@[A-Za-z0-9._~-]+/)?[A-Za-z0-9._~-]+$")
       SAFE_VERSION = re.compile(r"^[A-Za-z0-9.+!_-]+$")
 
@@ -371,15 +374,32 @@ checks:
           return {canonicalize_name(match[1]): match[2] for match in found if match}
 
 
-      def untested_requirement(line):
+      def requirement_files(rev):
+          """{path: content} of the requirements files in a commit, and of the files they include."""
+          tracked = git("ls-tree", "-r", "--name-only", "-z", rev).stdout.decode("utf-8", "replace").split("\0")
+          queue, found = [path for path in tracked if REQUIREMENTS.search(path)], {}
+          while queue:
+              path = queue.pop(0)
+              if path in found or path not in tracked or (text := show(rev, path)) is None:
+                  continue
+              found[path] = text
+              queue += [included(line, path) for _, line in requirement_lines(text) if INCLUDE.match(line)]
+          return found
+
+
+      def included(line, path):
+          """The file that a line such as "-r base.txt" names, seen from the file it is in."""
+          return os.path.normpath(os.path.join(os.path.dirname(path), INCLUDE.match(line)[1]))
+
+
+      def untested_requirement(line, path, read):
           """(label, reason) for a line that brings in something this Check does not test, or None."""
           if PINNED.match(line):
               return None
           option, _, value = re.sub(r"^(--[\w-]+)=", r"\1 ", line).partition(" ")
           label = re.sub(r"//[^/@\s]*@", "//", line.split(" --hash")[0])  # an address can hold a password
-          if option in ("-r", "--requirement", "-c", "--constraint"):
-              read = REQUIREMENTS.match(Path(value).name)
-              return None if read else (label, 'Only files called "requirements*.txt" are read.')
+          if INCLUDE.match(line):
+              return None if included(line, path) in read else (label, "It is not a file in this repository.")
           if option in ("-i", "--index-url", "--extra-index-url", "-f", "--find-links"):
               return label, "Packages are tested as they are on PyPI, which can differ from what this address gives you."
           if option in ("-e", "--editable"):
@@ -390,6 +410,10 @@ checks:
               return label, "Only packages from PyPI are tested."
           if re.match(r"[./]|[\w.-]+/", line):
               return None  # a folder in this repository: the project's own code
+          try:
+              Requirement(label)
+          except InvalidRequirement:
+              return None  # pip could not install this either, so it is probably not a requirements file
           return label, 'The version is not fixed, so it can change at any time. Pin it with "==" to have it tested.'
 
 
@@ -794,17 +818,23 @@ checks:
           bundle = WORK / "bundle"
           bundle.mkdir(parents=True)
           jobs, texts, skipped, failed = [], {}, [], 0
-          for path in git("ls-files", "-z").stdout.decode().split("\0"):
-              leaf = Path(path).name
-              is_lock = leaf in NODE_LOCKS | PYTHON_LOCKS
-              if not (is_lock or REQUIREMENTS.match(leaf)):
-                  continue
-              head_text, base_text = show("HEAD", path), show(BASE, path) if BASE else None
+          head_files, base_files = requirement_files("HEAD"), requirement_files(BASE) if BASE else {}
+          locks = [path for path in git("ls-files", "-z").stdout.decode().split("\0")
+                   if Path(path).name in NODE_LOCKS | PYTHON_LOCKS]
+          for path in [*locks, *head_files]:
+              is_lock = path in locks
+              if is_lock:
+                  head_text, base_text = show("HEAD", path), show(BASE, path) if BASE else None
+              else:
+                  head_text, base_text = head_files[path], base_files.get(path)
               if head_text is None or head_text == base_text:
                   continue
               texts[path] = {"new": head_text, "old": base_text}
               try:
-                  jobs += (changed_lock if is_lock else changed_requirements)(path, base_text, head_text)
+                  found = (changed_lock if is_lock else changed_requirements)(path, base_text, head_text)
+                  # Requirements files often repeat each other's pins: test the same change once.
+                  jobs += [j for j in found if is_lock or not any(
+                      all(j[k] == other[k] for k in ("name", "old", "new")) for other in jobs if "new_id" not in other)]
               except Unsupported as error:
                   skipped.append({"label": path, "file": path, "line": 1, "why": f"The reason: {error}."})
                   continue
@@ -814,7 +844,7 @@ checks:
               if not is_lock:
                   before = {line for _, line in requirement_lines(base_text or "")}
                   for number, line in requirement_lines(head_text):
-                      if line not in before and (untested := untested_requirement(line)):
+                      if line not in before and (untested := untested_requirement(line, path, head_files)):
                           skipped.append({"label": untested[0], "file": path, "line": number, "why": untested[1]})
 
           def label(job):

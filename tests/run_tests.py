@@ -108,9 +108,10 @@ def wheel(repo, version, code, pth=None, files=None):
             z.writestr(name, text)
 
 
-def py_commit(repo, version, code="", pth=None, files=None):
+def py_commit(repo, version, code="", pth=None, files=None, name="requirements.txt"):
     wheel(repo, version, code, pth, files)
-    (repo / "requirements.txt").write_text(f"# pinned\ntidytext=={version}\n")
+    (repo / name).parent.mkdir(exist_ok=True)
+    (repo / name).write_text(f"# pinned\ntidytext=={version}\n")
     commit(repo)
 
 
@@ -338,6 +339,7 @@ def requirements_that_are_not_tested_are_reported():
     py_commit(repo, "1.0.0", "x = 1\n")
     same = "# a comment\nflask>=2\n"
     (repo / "requirements.txt").write_text(same + "tidytext==1.0.0\n")
+    (repo / "requirements-dev.txt").write_text("")
     commit(repo)
     (repo / "requirements.txt").write_text(same + "tidytext==1.0.0  # still pinned\n")
     commit(repo)
@@ -350,9 +352,53 @@ def requirements_that_are_not_tested_are_reported():
     expect(run_check(repo), 0,
            r'::warning file=requirements.txt,line=3::Not tested: tidytext>=1, requests, numpy==2\.\*\. The version is not',
            r"line=7::Not tested: odd @ git\+https://git\.example/odd\. Only packages from PyPI",
-           r"line=8::Not tested: -r base\.txt\. Only files", r"line=12::Not tested: --index-url https://mirror",
+           r"line=8::Not tested: -r base\.txt\. It is not a file in this repository", r"line=12::Not tested: --index-url https://mirror",
            r"Not tested: 6 more", absent=["secret", "flask", "requirements-dev", "libs/own", "no package changes",
                                           "DETONATE_MAX_PACKAGES"])
+
+
+@case
+def requirements_files_with_other_names_are_read():
+    for number, (name, root) in enumerate((("requirements/base.txt", None), ("dev-requirements.txt", None),
+                                           ("deps/live.txt", "-r deps/more.txt\n"), ("limits.txt", "-climits.txt\n"))):
+        repo = new_repo(f"names{number}")
+        if root:
+            (repo / "deps").mkdir()
+            (repo / "deps/more.txt").write_text("--requirement=live.txt\n")  # relative to this file
+            (repo / "requirements.txt").write_text(root)
+        py_commit(repo, "1.0.0", "x = 1\n", name=name)
+        py_commit(repo, "1.0.1", PY_THEFT, name=name)
+        expect(run_check(repo), 1, rf"::error file={re.escape(name)},line=2", r"\$NPM_TOKEN to collector\.example",
+               r"Go back to tidytext 1\.0\.0")
+
+
+@case
+def requirements_that_a_new_line_includes_are_tested():
+    repo = new_repo("included")
+    py_commit(repo, "1.0.0", PY_THEFT, name="old.txt")  # in the repository, but nothing uses it
+    commit(repo)
+    expect(run_check(repo), 0, "no package changes")
+    (repo / "requirements.txt").write_text("-r old.txt\n")
+    commit(repo)
+    expect(run_check(repo), 1, r"::error file=old\.txt,line=2", r"\$NPM_TOKEN to collector\.example")
+
+
+@case
+def the_same_change_in_two_requirements_files_is_tested_once():
+    repo = new_repo("twice")
+    for version in ("1.0.0", "1.0.1"):
+        (repo / "requirements").mkdir(exist_ok=True)
+        (repo / "requirements/dev.txt").write_text(f"tidytext=={version}\n")
+        py_commit(repo, version, "x = 1\n", name="requirements/base.txt")
+    expect(run_check(repo), 0, r"0 of 1 changed package\(s\) blocked, 1 clean")
+
+
+@case
+def text_that_only_looks_like_a_requirements_file_is_left_alone():
+    repo = new_repo("prose")
+    (repo / "system-requirements.txt").write_text("You need a recent browser.\n\n* Chrome 120 or later: yes\n")
+    commit(repo)
+    expect(run_check(repo), 0, "no package changes", absent=["::warning"])
 
 
 @case
