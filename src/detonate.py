@@ -557,12 +557,13 @@ def main():
             report(job, "warning", notes)
         result = "BLOCKED" if block else "check" if notes else "clean" if note in ("", NO_CODE) else "partly tested"
         rows.append((title, result, "; ".join(block + notes) or note or "nothing new"))
-    if plan["skipped"]:
-        first = plan["skipped"][0]
-        names = ", ".join(clean(s["label"], 80) for s in plan["skipped"][:10])
-        print(f"::warning file={clean(first['file'])},line={first['line']}::Not tested: {names}"
-              f"{' and more' if len(plan['skipped']) > 10 else ''} ({len(plan['skipped'])} package(s)). "
-              "Split the pull request or raise DETONATE_MAX_PACKAGES.")
+    groups = {}
+    for skip in plan["skipped"]:
+        groups.setdefault((skip["file"], skip["why"]), []).append(skip)
+    for (file, why), group in groups.items():  # one warning each, at the first line it is about
+        names = ", ".join(clean(s["label"], 80) for s in group[:10])
+        print(f"::warning file={clean(file)},line={group[0]['line']}::Not tested: {names}"
+              f"{f' and {len(group) - 10} more' if len(group) > 10 else ''}. {clean(why)}")
     print("::sandbox-summary::")
     if not rows and not plan["skipped"] and not plan["elsewhere"]:
         print("### Detonate: no package changes in this pull request")
@@ -573,7 +574,7 @@ def main():
         for row in rows:
             print("| " + " | ".join(cell.replace("|", "/") for cell in row) + " |")
     if plan["skipped"]:
-        print(f"\nNot tested: {len(plan['skipped'])} package(s), listed in the warning.")
+        print(f"\nNot tested: {len(plan['skipped'])} more, listed in the warnings.")
     if plan["elsewhere"]:
         print(f"\nNot tested, built for other platforms: {len(plan['elsewhere'])} package(s).")
     print("::end-sandbox-summary::")

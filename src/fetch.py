@@ -42,6 +42,7 @@ NODE_LOCKS = {"package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yar
 PYPI_SIMPLE = "https://pypi.org/simple"
 PYPI_FILES = "files.pythonhosted.org"
 PYTHON_LOCKS = {"uv.lock", "poetry.lock"}
+REQUIREMENTS = re.compile(r"requirements.*\.txt$")
 SAFE_NAME = re.compile(r"^(@[A-Za-z0-9._~-]+/)?[A-Za-z0-9._~-]+$")
 SAFE_VERSION = re.compile(r"^[A-Za-z0-9.+!_-]+$")
 
@@ -312,14 +313,51 @@ def read_poetry(text):
     return python_lock(text, describe)
 
 
+def requirement_lines(text):
+    """(line number, content) of a requirements file, without comments and with
+    lines that end in a backslash joined to the next one."""
+    content, start = "", 0
+    for number, line in enumerate(text.splitlines(), 1):
+        start = start or number
+        line = re.sub(r"(^|\s)#.*", "", line).rstrip()
+        content += " " + line.removesuffix("\\")
+        if not line.endswith("\\"):
+            if content.strip():
+                yield start, " ".join(content.split())
+            content, start = "", 0
+    if content.strip():
+        yield start, " ".join(content.split())
+
+
+PINNED = re.compile(r"([A-Za-z0-9._-]+)\s*(?:\[[^\]]*\])?\s*===?\s*([A-Za-z0-9.+!_-]+)(?=$|[\s,;])")
+
+
 def read_requirements(text):
     """{name: version} for the pinned lines of a requirements file."""
-    pins = {}
-    for line in text.splitlines():
-        match = re.match(r"^\s*([A-Za-z0-9._-]+)(?:\[[^\]]*\])?\s*==\s*([A-Za-z0-9.+!_-]+)", line)
-        if match:
-            pins[canonicalize_name(match[1])] = match[2]
-    return pins
+    found = (PINNED.match(line) for _, line in requirement_lines(text))
+    return {canonicalize_name(match[1]): match[2] for match in found if match}
+
+
+def untested_requirement(line):
+    """(label, reason) for a line that brings in something this Check does not test, or None."""
+    if PINNED.match(line):
+        return None
+    option, _, value = re.sub(r"^(--[\w-]+)=", r"\1 ", line).partition(" ")
+    label = re.sub(r"//[^/@\s]*@", "//", line.split(" --hash")[0])  # an address can hold a password
+    if option in ("-r", "--requirement", "-c", "--constraint"):
+        read = REQUIREMENTS.match(Path(value).name)
+        return None if read else (label, 'Only files called "requirements*.txt" are read.')
+    if option in ("-i", "--index-url", "--extra-index-url", "-f", "--find-links"):
+        return label, "Packages are tested as they are on PyPI, which can differ from what this address gives you."
+    if option in ("-e", "--editable"):
+        line = value
+    elif option.startswith("-"):
+        return None
+    if "://" in line or line.endswith((".whl", ".tar.gz", ".zip")):
+        return label, "Only packages from PyPI are tested."
+    if re.match(r"[./]|[\w.-]+/", line):
+        return None  # a folder in this repository: the project's own code
+    return label, 'The version is not fixed, so it can change at any time. Pin it with "==" to have it tested.'
 
 
 def line_of(text, pattern):
@@ -726,7 +764,7 @@ def main():
     for path in git("ls-files", "-z").stdout.decode().split("\0"):
         leaf = Path(path).name
         is_lock = leaf in NODE_LOCKS | PYTHON_LOCKS
-        if not (is_lock or re.match(r"requirements.*\.txt$", leaf)):
+        if not (is_lock or REQUIREMENTS.match(leaf)):
             continue
         head_text, base_text = show("HEAD", path), show(BASE, path) if BASE else None
         if head_text is None or head_text == base_text:
@@ -735,16 +773,23 @@ def main():
         try:
             jobs += (changed_lock if is_lock else changed_requirements)(path, base_text, head_text)
         except Unsupported as error:
-            skipped.append({"label": f"{path}, because {error}", "file": path, "line": 1})
+            skipped.append({"label": path, "file": path, "line": 1, "why": f"The reason: {error}."})
+            continue
         except Exception as error:  # a lockfile we cannot read must never look like a pass
             print(f"::error file={plain(path)}::Could not read this lockfile ({type(error).__name__})")
             return 1
+        if not is_lock:
+            before = {line for _, line in requirement_lines(base_text or "")}
+            for number, line in requirement_lines(head_text):
+                if line not in before and (untested := untested_requirement(line)):
+                    skipped.append({"label": untested[0], "file": path, "line": number, "why": untested[1]})
 
     def label(job):
         return f"{job['name']}@{job['new']}"
     elsewhere = [label(j) for j in jobs if not j["runs_here"]]
     jobs = [j for j in jobs if j["runs_here"]]
-    skipped += [{"label": label(j), "file": j["file"], "line": j["line"]} for j in jobs[MAX_PACKAGES:]]
+    skipped += [{"label": label(j), "file": j["file"], "line": j["line"],
+                 "why": "Split the pull request or raise DETONATE_MAX_PACKAGES."} for j in jobs[MAX_PACKAGES:]]
     jobs = jobs[:MAX_PACKAGES]
     print(f"{len(jobs)} changed package(s) to detonate, {len(skipped)} skipped, "
           f"{len(elsewhere)} for other platforms")

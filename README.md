@@ -92,7 +92,7 @@ Our first version blocked only litellm 1.82.8. The axios and TanStack copies got
 - **Python modules inside a package** are loaded only if importing the package loads them. This is how the litellm 1.82.7 copy gets through.
 - **Packages built for other systems.** Checks usually run on arm64 Linux, so a Windows, macOS or x86-only build is listed as not tested.
 - **Python packages without a ready-built wheel**, Git dependencies and npm 6 lockfiles are reported as not tested.
-- **Dependencies of `requirements.txt` packages** are not pinned there, so the latest versions are used. Lines without `==` are not tested and not reported.
+- **Dependencies of `requirements.txt` packages** are not pinned there, so the latest versions are used. New or changed lines without `==` are not tested, and a warning lists them.
 
 Replacing a registry release with a Git fork of the same version fails the Check, even when you mean to do it.
 

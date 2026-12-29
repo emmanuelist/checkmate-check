@@ -333,6 +333,37 @@ def large_updates_are_shared_split_and_restored():
 
 
 @case
+def requirements_that_are_not_tested_are_reported():
+    repo = new_repo("loose")
+    py_commit(repo, "1.0.0", "x = 1\n")
+    same = "# a comment\nflask>=2\n"
+    (repo / "requirements.txt").write_text(same + "tidytext==1.0.0\n")
+    commit(repo)
+    (repo / "requirements.txt").write_text(same + "tidytext==1.0.0  # still pinned\n")
+    commit(repo)
+    expect(run_check(repo), 0, "no package changes", absent=["::warning"])  # flask>=2 did not change
+    (repo / "requirements.txt").write_text(
+        same + "tidytext>=1\nrequests\nnumpy==2.* \\\n  --hash=sha256:aa\n"
+        "odd @ git+https://user:secret@git.example/odd\n-r base.txt\n-r requirements-dev.txt\n-e .\n./libs/own\n"
+        "--index-url https://mirror.example/simple\n--pre\n")
+    commit(repo)
+    expect(run_check(repo), 0,
+           r'::warning file=requirements.txt,line=3::Not tested: tidytext>=1, requests, numpy==2\.\*\. The version is not',
+           r"line=7::Not tested: odd @ git\+https://git\.example/odd\. Only packages from PyPI",
+           r"line=8::Not tested: -r base\.txt\. Only files", r"line=12::Not tested: --index-url https://mirror",
+           r"Not tested: 6 more", absent=["secret", "flask", "requirements-dev", "libs/own", "no package changes",
+                                          "DETONATE_MAX_PACKAGES"])
+
+
+@case
+def pinned_requirements_are_read_in_every_form():
+    fetch = import_stage("fetch")
+    pins = fetch.read_requirements("A.b==1.0\nc[x,y] == 2.0 ; python_version > '3'\nd==3.0 \\\n    --hash=sha256:aa\n"
+                                   "e===4.0\nf==5.0,<6\ng==6.*\nh>=7\n# i==8\n")
+    assert pins == {"a-b": "1.0", "c": "2.0", "d": "3.0", "e": "4.0", "f": "5.0"}, pins
+
+
+@case
 def git_dependencies_and_old_lockfiles_are_reported():
     repo = new_repo("unsupported")
     (repo / "yarn.lock").write_text('"odd@github:a/odd":\n  version "1.0.0"\n'
@@ -724,7 +755,7 @@ def packages_over_the_limit_are_reported():
     repo = new_repo("limit")
     npm_commit(repo, "1.0.0", index=CLEAN)
     npm_commit(repo, "1.0.1", index=js(READ))
-    expect(run_check(repo, DETONATE_MAX_PACKAGES="0"), 0, r"::warning.*Not tested.*tidy-text@1\.0\.1",
+    expect(run_check(repo, DETONATE_MAX_PACKAGES="0"), 0, r"::warning.*Not tested.*tidy-text@1\.0\.1\. Split the",
            absent=["no package changes"])
 
 
