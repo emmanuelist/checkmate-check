@@ -11,7 +11,7 @@ HEAD = """\
 # into .chainguard/ if you already have a .chainguard/ci.yaml.
 version: 1
 environment:
-  packages: [python-3.13, py3.13-pip, nodejs-22, npm, git, strace, openssl]
+  packages: [python-3.13, py3.13-pip, py3.13-pyyaml, nodejs-22, git, strace, openssl]
 checks:
   fetch:
     description: Downloads the old and new version of each changed package. Runs none of their code.

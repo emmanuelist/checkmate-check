@@ -256,7 +256,7 @@ def watch(command, cwd, sink, extra_env=None):
         os.chown(path, RUN_UID, RUN_UID)
     trace = home.parent / "trace"
     os.chown(home.parent, RUN_UID, RUN_UID)
-    env = {"PATH": f"{cwd}/node_modules/.bin:/usr/local/bin:/usr/bin:/bin", "HOME": str(home), "CI": "true",
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(home), "CI": "true",
            "TMPDIR": "/tmp", "NODE_EXTRA_CA_CERTS": str(sink.ca), "SSL_CERT_FILE": str(sink.ca),
            "REQUESTS_CA_BUNDLE": str(sink.ca), "CURL_CA_BUNDLE": str(sink.ca),
            "PYTHONDONTWRITEBYTECODE": "1", **bait.env, **(extra_env or {})}
@@ -337,23 +337,24 @@ def python_modules(tree, name):
 
 def detonate(job, side, bundle, sink):
     """Everything one version does at install and at import. Returns (behaviour, note)."""
-    tree = bundle / job[f"{side}_tree"]
+    tree = bundle / job[f"{side}_path"]
     if job["eco"] == "pypi":
         modules = python_modules(tree, job["name"])
         seen, code = watch([sys.executable, "-c", PYTHON_LOAD, str(tree), *modules], tree, sink)
         return seen, "" if modules and code == 0 else "did not import cleanly"
-    folder, seen, note = tree / job[f"{side}_path"], set(), ""
+    folder, seen, note = tree, set(), ""
     if not (folder / "package.json").exists():
-        return seen, "not installed on this platform"
+        return seen, "has no package.json"
+    parent = Path(str(folder)[: -len(job["name"]) - len("/node_modules/")])
     scripts = json.loads((folder / "package.json").read_text()).get("scripts") or {}
     for step in ("preinstall", "install", "postinstall"):
         if scripts.get(step):
             more, code = watch(["sh", "-c", scripts[step]], folder, sink, {
-                "npm_lifecycle_event": step, "npm_package_name": job["name"], "INIT_CWD": str(tree)})
+                "npm_lifecycle_event": step, "npm_package_name": job["name"], "INIT_CWD": str(parent),
+                "PATH": f"{parent}/node_modules/.bin:/usr/local/bin:/usr/bin:/bin"})
             seen |= more
             note = note or ("" if code == 0 else f"{step} script did not finish")
-    parent = str(folder)[: -len(job["name"]) - len("/node_modules/")]
-    more, code = watch(["node", "--input-type=module", "-e", NODE_LOAD, job["name"]], Path(parent), sink)
+    more, code = watch(["node", "--input-type=module", "-e", NODE_LOAD, job["name"]], parent, sink)
     return seen | more, note or ("" if code == 0 else "did not import cleanly")
 
 
