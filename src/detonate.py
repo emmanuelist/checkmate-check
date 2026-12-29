@@ -5,6 +5,7 @@ local sinkhole answers every DNS name and records what the package tries to
 send. The old version runs first, so only behaviour the update adds is reported.
 """
 import base64
+import csv
 import ctypes
 import json
 import os
@@ -256,7 +257,7 @@ def watch(command, cwd, sink, extra_env=None):
         os.chown(path, RUN_UID, RUN_UID)
     trace = home.parent / "trace"
     os.chown(home.parent, RUN_UID, RUN_UID)
-    env = {"PATH": f"{cwd}/node_modules/.bin:/usr/local/bin:/usr/bin:/bin", "HOME": str(home), "CI": "true",
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(home), "CI": "true",
            "TMPDIR": "/tmp", "NODE_EXTRA_CA_CERTS": str(sink.ca), "SSL_CERT_FILE": str(sink.ca),
            "REQUESTS_CA_BUNDLE": str(sink.ca), "CURL_CA_BUNDLE": str(sink.ca),
            "PYTHONDONTWRITEBYTECODE": "1", **bait.env, **(extra_env or {})}
@@ -304,57 +305,153 @@ def watch(command, cwd, sink, extra_env=None):
     return seen, code
 
 
-NODE_LOAD = ("import(process.argv[1]).then(() => 0, () => 3)"
-             f".then(code => setTimeout(() => process.exit(code), {int(LINGER * 1000)}))")
+MAX_ENTRIES = 1000
+# Loads the main entry and every other entry the package offers, each the way that works.
+# Exit codes: 0 all loaded, 3 the main entry or everything failed, 4 some entries failed.
+NODE_LOAD = """
+import { createRequire } from "node:module";
+const [name, ...others] = process.argv.slice(1);
+const require = createRequire(process.cwd() + "/load.js");
+let done = false;
+process.on("exit", () => { if (!done) process.exitCode = 5; });
+process.on("uncaughtException", () => {});
+process.on("unhandledRejection", () => {});
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function load(entry) {
+  try {
+    return await Promise.race([import(entry).then(() => "yes"), wait(3000).then(() => "no")]);
+  } catch (error) {
+    try { require(entry); return "yes"; }
+    catch { return error?.code === "ERR_PACKAGE_PATH_NOT_EXPORTED" ? "not offered" : "no"; }
+  }
+}
+const main = await load(name), rest = [];
+for (const entry of others) rest.push(await load(name + entry.slice(1)));
+await wait(%d);
+done = true;
+const loaded = [main, ...rest].filter(r => r === "yes").length;
+process.exit(main === "no" || !loaded ? 3 : rest.includes("no") ? 4 : 0);
+""" % int(LINGER * 1000)
+ENTRY_LIMIT = "only the first {} of its {} entry points were loaded"
+NO_CODE = "has no code to run, only files such as type definitions"
+NOTES = {0: "", 3: "did not import cleanly", 4: "some of its entry points did not load"}
+CODE = (".js", ".cjs", ".mjs", ".node", ".wasm")
+
+
+def targets(value):
+    """The files that one entry of a package's "exports" can lead to."""
+    if isinstance(value, str):
+        return [value]
+    values = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+    return [target for inner in values for target in targets(inner)]
+
+
+def entries(folder, meta):
+    """Every entry the package offers besides its main one, such as "./auth", and whether some
+    were left out because they are commands: loading those would start them, as no import does."""
+    offered, found = meta.get("exports"), []
+    if not isinstance(offered, dict):
+        return [], False
+    commands = {os.path.normpath(t) for t in targets(meta.get("bin"))}
+    files = ["./" + str(f.relative_to(folder)) for f in sorted(folder.rglob("*")) if f.name.endswith(CODE)]
+    for key, value in offered.items():
+        for place in targets(value) if key.startswith("./") else ():
+            if "*" in key and "*" in place:
+                start, _, end = place.partition("*")
+                found += [(key.replace("*", f[len(start):len(f) - len(end)]), f) for f in files
+                          if f.startswith(start) and f.endswith(end) and len(f) > len(start) + len(end)]
+            elif "*" not in key and place.endswith(CODE):
+                found.append((key, place))
+    started = {key for key, place in found if os.path.normpath(place) in commands}
+    return [key for key in dict.fromkeys(key for key, _ in found) if key not in started], bool(started)
+
+
+def contents(folder):
+    """"code" if Node can load something here, "program" if there is only an executable, or ""."""
+    kind = ""
+    for path in folder.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        if path.name.endswith(CODE):
+            return "code"
+        with path.open("rb") as source:
+            if source.read(4)[:4] == b"\x7fELF" or path.stat().st_mode & 0o111:
+                kind = "program"
+    return kind
+
+
 PYTHON_LOAD = """
 import importlib, site, sys, time
 site.addsitedir(sys.argv[1])
-bad = 0
+failed = 0
 for name in sys.argv[2:]:
     try:
         importlib.import_module(name)
     except BaseException:
-        bad = 3
+        failed += 1
 time.sleep(%s)
-sys.exit(bad)
+sys.exit(0 if not failed else 3 if failed == len(sys.argv[2:]) else 4)
 """ % LINGER
 
 
 def python_modules(tree, name):
+    """What to import for this package, and whether it holds any code at all. A folder without
+    __init__.py is a name that packages share, such as "google", so look for what is inside."""
     wanted = re.sub(r"[-_.]+", "-", name).lower()
+    modules, code = [], False
     for info in tree.glob("*.dist-info"):
         project = info.name.removesuffix(".dist-info").rsplit("-", 1)[0]
-        if re.sub(r"[-_.]+", "-", project).lower() != wanted:
+        if re.sub(r"[-_.]+", "-", project).lower() != wanted or not (info / "RECORD").exists():
             continue
-        top = info / "top_level.txt"
-        if top.exists():
-            return [m for m in top.read_text().split() if m.isidentifier()]
-        record = (info / "RECORD").read_text() if (info / "RECORD").exists() else ""
-        first = {row.split(",")[0].split("/")[0] for row in record.splitlines()}
-        return sorted({f.removesuffix(".py") for f in first if f.removesuffix(".py").isidentifier()})
-    return []
+        for row in csv.reader((info / "RECORD").read_text().splitlines()):
+            parts = row[0].split("/") if row else [""]
+            code = code or parts[-1].endswith((".py", ".so", ".pth")) or "bin" in parts[:-1]
+            if not parts[-1].endswith((".py", ".so")):
+                continue
+            depth = next((n for n in range(1, len(parts)) if (tree.joinpath(*parts[:n]) / "__init__.py").exists()),
+                         len(parts))
+            module = [*parts[:depth - 1], parts[depth - 1].split(".")[0]]
+            if all(part.isidentifier() for part in module):
+                modules.append(".".join(module))
+    return list(dict.fromkeys(modules)), code
 
 
 def detonate(job, side, bundle, sink):
     """Everything one version does at install and at import. Returns (behaviour, note)."""
-    tree = bundle / job[f"{side}_tree"]
+    tree = bundle / job[f"{side}_path"]
     if job["eco"] == "pypi":
-        modules = python_modules(tree, job["name"])
-        seen, code = watch([sys.executable, "-c", PYTHON_LOAD, str(tree), *modules], tree, sink)
-        return seen, "" if modules and code == 0 else "did not import cleanly"
-    folder, seen, note = tree / job[f"{side}_path"], set(), ""
+        modules, has_code = python_modules(tree, job["name"])
+        # Also with nothing to import: Python runs the .pth files of installed packages.
+        seen, code = watch([sys.executable, "-c", PYTHON_LOAD, str(tree), *modules[:MAX_ENTRIES]], tree, sink)
+        if not modules:
+            return seen, "did not import cleanly" if has_code else NO_CODE
+        note = NOTES.get(code, "stopped before everything was loaded")
+        return seen, note or ENTRY_LIMIT.format(MAX_ENTRIES, len(modules)) if len(modules) > MAX_ENTRIES else note
+    folder, seen, note = tree, set(), ""
     if not (folder / "package.json").exists():
-        return seen, "not installed on this platform"
-    scripts = json.loads((folder / "package.json").read_text()).get("scripts") or {}
+        return seen, "has no package.json"
+    parent = Path(str(folder)[: -len(job["name"]) - len("/node_modules/")])
+    meta = json.loads((folder / "package.json").read_text())
+    scripts = meta.get("scripts") or {}
     for step in ("preinstall", "install", "postinstall"):
         if scripts.get(step):
             more, code = watch(["sh", "-c", scripts[step]], folder, sink, {
-                "npm_lifecycle_event": step, "npm_package_name": job["name"], "INIT_CWD": str(tree)})
+                "npm_lifecycle_event": step, "npm_package_name": job["name"], "INIT_CWD": str(parent),
+                "PATH": f"{parent}/node_modules/.bin:/usr/local/bin:/usr/bin:/bin"})
             seen |= more
             note = note or ("" if code == 0 else f"{step} script did not finish")
-    parent = str(folder)[: -len(job["name"]) - len("/node_modules/")]
-    more, code = watch(["node", "--input-type=module", "-e", NODE_LOAD, job["name"]], Path(parent), sink)
-    return seen | more, note or ("" if code == 0 else "did not import cleanly")
+    kind = contents(folder)
+    if kind != "code":
+        return seen, note or ("only contains a program, which was not started" if kind else NO_CODE)
+    others, commands = entries(folder, meta)
+    more, code = watch(["node", "--input-type=module", "-e", NODE_LOAD, job["name"], *others[:MAX_ENTRIES]],
+                       parent, sink)
+    note = note or NOTES.get(code, "stopped before everything was loaded")
+    if not note and len(others) > MAX_ENTRIES:
+        note = ENTRY_LIMIT.format(MAX_ENTRIES, len(others))
+    if not note and commands:
+        note = "lists a command as an entry point, which was not started"
+    return seen | more, note
 
 
 TEXT = {
@@ -389,14 +486,30 @@ def report(job, level, lines):
           f"When installed or imported, {label} {'; '.join(lines)}. {advice}")
 
 
+def receive(bundle):
+    """Unpack what stage 1 sent, and give every folder its own copy of the files that
+    stage 1 shared, so that one package cannot change the files of another."""
+    with subprocess.Popen(["tar", "-xz", "--no-same-owner", "-C", str(bundle)], stdin=subprocess.PIPE) as tar:
+        for number in range(len(list(INPUTS.glob("part*")))):
+            with (INPUTS / f"part{number}" / "data").open("rb") as part:
+                shutil.copyfileobj(part, tar.stdin, 1024 * 1024)
+    if tar.returncode:
+        raise SystemExit("::error::The packages from the fetch check could not be unpacked")
+    for folder, _, names in os.walk(bundle):
+        for path in (Path(folder, name) for name in names):
+            if not path.is_symlink() and path.stat().st_nlink > 1:
+                copy = path.with_name(path.name + ".detonate-copy")
+                shutil.copy(path, copy)
+                copy.replace(path)
+
+
 def main():
     shutil.rmtree(WORK, ignore_errors=True)
     bundle = WORK / "bundle"
     bundle.mkdir(parents=True)
     os.chmod(WORK, 0o755)
     ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # adopt orphans, so detached processes can be stopped
-    packed = b"".join((INPUTS / f"part{n}" / "data").read_bytes() for n in range(4))
-    subprocess.run(["tar", "-xz", "--no-same-owner", "-C", str(bundle)], input=packed, check=True)
+    receive(bundle)
     plan = json.loads((bundle / "plan.json").read_text())
     rows, blocked = [], 0
     if plan["jobs"]:
@@ -411,7 +524,9 @@ def main():
             rows.append((title, "not tested", clean(job["new_problem"])))
             continue
         before = set()
-        if job["old"] and not job.get("old_problem"):
+        if job.get("old_problem"):
+            job["old"] = None  # nothing to compare with, so judge it as a new package
+        if job["old"]:
             before, _ = detonate(job, "old", bundle, sink)
         after, note = detonate(job, "new", bundle, sink)
         block, notes = judge(job, after - before)
@@ -420,7 +535,7 @@ def main():
             report(job, "error", block + notes)
         elif notes:
             report(job, "warning", notes)
-        result = "BLOCKED" if block else "check" if notes else "partly tested" if note else "clean"
+        result = "BLOCKED" if block else "check" if notes else "clean" if note in ("", NO_CODE) else "partly tested"
         rows.append((title, result, "; ".join(block + notes) or note or "nothing new"))
     if plan["skipped"]:
         first = plan["skipped"][0]
